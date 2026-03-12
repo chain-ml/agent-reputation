@@ -13,6 +13,7 @@ from agent_rep.analysis.metrics import (
     wilson_interval,
 )
 from agent_rep.analysis.risk_level import assess_skill
+from agent_rep.ingest.repository import load_labeled_skill_dataset
 from agent_rep.models import RiskLayer, RiskLevel, ScanResult
 
 
@@ -141,6 +142,18 @@ def run_week2_experiment(
         layer_f1_scores=layer_f1_scores,
         assessment_by_skill=assessment_levels,
     )
+
+
+async def run_week2_experiment_from_db(
+    conn,
+    *,
+    holdout_only: bool = False,
+) -> Week2ExperimentReport:
+    """Load labeled data from PostgreSQL and run the Week 2 experiment."""
+    dataset, truth = await load_labeled_skill_dataset(conn, holdout_only=holdout_only)
+    if not truth:
+        raise ValueError("no labeled skills are available for Week 2 evaluation")
+    return run_week2_experiment(dataset, truth)
 
 
 def render_week2_report(report: Week2ExperimentReport) -> str:

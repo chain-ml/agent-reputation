@@ -14,6 +14,7 @@ Ownership: Claude Code (ccode-spike branch)
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import click
@@ -51,6 +52,48 @@ def _get_scanner(name: str):
             f"Unknown scanner: {name}. Available: {', '.join(scanners)}"
         )
     return cls()
+
+
+def _split_logins(raw: tuple[str, ...]) -> tuple[str, ...]:
+    if raw:
+        return tuple(login for item in raw for login in item.split(",") if login.strip())
+    env_value = os.environ.get("AGENT_REP_GITHUB_LOGINS", "")
+    return tuple(login.strip() for login in env_value.split(",") if login.strip())
+
+
+def _build_public_api_config(
+    *,
+    koi_url: str | None,
+    clawhub_url: str | None,
+    skills_sh_snyk_url: str | None,
+    skills_sh_socket_url: str | None,
+    skills_sh_gen_url: str | None,
+    clawsecure_url: str | None,
+    aguara_url: str | None,
+    github_graphql_url: str | None,
+    github_token: str | None,
+    github_logins: tuple[str, ...],
+):
+    from agent_rep.ingest.api_clients import PublicApiConfig
+
+    env_config = PublicApiConfig.from_env()
+    return PublicApiConfig(
+        koi_url=koi_url or env_config.koi_url,
+        koi_token=env_config.koi_token,
+        clawhub_url=clawhub_url or env_config.clawhub_url,
+        clawhub_token=env_config.clawhub_token,
+        skills_sh_snyk_url=skills_sh_snyk_url or env_config.skills_sh_snyk_url,
+        skills_sh_socket_url=skills_sh_socket_url or env_config.skills_sh_socket_url,
+        skills_sh_gen_url=skills_sh_gen_url or env_config.skills_sh_gen_url,
+        skills_sh_token=env_config.skills_sh_token,
+        clawsecure_url=clawsecure_url or env_config.clawsecure_url,
+        clawsecure_token=env_config.clawsecure_token,
+        aguara_url=aguara_url or env_config.aguara_url,
+        aguara_token=env_config.aguara_token,
+        github_graphql_url=github_graphql_url or env_config.github_graphql_url,
+        github_token=github_token or env_config.github_token,
+        github_logins=_split_logins(github_logins) or env_config.github_logins,
+    )
 
 
 @click.group()
@@ -294,6 +337,253 @@ def sources() -> None:
         console.print(table)
 
     _run_async(_sources())
+
+
+@main.command("probe-sources")
+@click.option("--koi-url", type=str, help="Koi API URL")
+@click.option("--clawhub-url", type=str, help="ClawHub metadata URL")
+@click.option("--skills-sh-snyk-url", type=str, help="skills.sh Snyk URL")
+@click.option("--skills-sh-socket-url", type=str, help="skills.sh Socket URL")
+@click.option("--skills-sh-gen-url", type=str, help="skills.sh Gen URL")
+@click.option("--clawsecure-url", type=str, help="ClawSecure URL")
+@click.option("--aguara-url", type=str, help="Aguara Watch URL")
+@click.option(
+    "--github-graphql-url",
+    type=str,
+    help="GitHub GraphQL URL",
+)
+@click.option(
+    "--github-token",
+    type=str,
+    help="GitHub token override (otherwise use GITHUB_TOKEN)",
+)
+@click.option(
+    "--github-login",
+    "github_logins",
+    multiple=True,
+    help="GitHub login to probe/fetch; may be repeated or comma-separated",
+)
+def probe_sources_command(
+    koi_url: str | None,
+    clawhub_url: str | None,
+    skills_sh_snyk_url: str | None,
+    skills_sh_socket_url: str | None,
+    skills_sh_gen_url: str | None,
+    clawsecure_url: str | None,
+    aguara_url: str | None,
+    github_graphql_url: str | None,
+    github_token: str | None,
+    github_logins: tuple[str, ...],
+) -> None:
+    """Run the Day 0 source spike and store results in Postgres."""
+
+    async def _probe_sources():
+        from agent_rep.ingest.service import probe_sources
+
+        config = _build_public_api_config(
+            koi_url=koi_url,
+            clawhub_url=clawhub_url,
+            skills_sh_snyk_url=skills_sh_snyk_url,
+            skills_sh_socket_url=skills_sh_socket_url,
+            skills_sh_gen_url=skills_sh_gen_url,
+            clawsecure_url=clawsecure_url,
+            aguara_url=aguara_url,
+            github_graphql_url=github_graphql_url,
+            github_token=github_token,
+            github_logins=github_logins,
+        )
+        if not config.configured():
+            raise click.ClickException("Configure at least one API source to probe")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await probe_sources(conn, config)
+        await pool.close()
+
+        table = Table(title="Day 0 Source Probe")
+        table.add_column("Source", style="cyan")
+        table.add_column("Status")
+        table.add_column("Coverage", justify="right")
+        table.add_column("Notes")
+        for check in result.checks:
+            table.add_row(
+                check.source_id,
+                check.status.value,
+                str(check.skills_covered),
+                check.notes or "",
+            )
+        console.print(table)
+
+    _run_async(_probe_sources())
+
+
+@main.command("ingest-public")
+@click.option("--koi", type=str, help="Koi clawdex JSON file or URL")
+@click.option("--clawhub", type=str, help="ClawHub metadata JSON file or URL")
+@click.option("--skills-sh-snyk", type=str, help="skills.sh Snyk JSON file or URL")
+@click.option("--skills-sh-socket", type=str, help="skills.sh Socket JSON file or URL")
+@click.option("--skills-sh-gen", type=str, help="skills.sh Gen JSON file or URL")
+@click.option("--clawsecure", type=str, help="ClawSecure JSON file or URL")
+@click.option("--aguara", type=str, help="Aguara Watch JSON file or URL")
+@click.option(
+    "--github-profiles",
+    type=str,
+    help="GitHub profile payload JSON file or URL",
+)
+def ingest_public(
+    koi: str | None,
+    clawhub: str | None,
+    skills_sh_snyk: str | None,
+    skills_sh_socket: str | None,
+    skills_sh_gen: str | None,
+    clawsecure: str | None,
+    aguara: str | None,
+    github_profiles: str | None,
+) -> None:
+    """Ingest public-source JSON payloads into Postgres."""
+
+    async def _ingest_public():
+        from agent_rep.ingest.fetch import PublicIngestLocations
+        from agent_rep.ingest.service import ingest_public_sources
+
+        locations = PublicIngestLocations(
+            koi=koi,
+            clawhub=clawhub,
+            skills_sh_snyk=skills_sh_snyk,
+            skills_sh_socket=skills_sh_socket,
+            skills_sh_gen=skills_sh_gen,
+            clawsecure=clawsecure,
+            aguara=aguara,
+            github_profiles=github_profiles,
+        )
+        if not locations.configured():
+            raise click.ClickException("Provide at least one source option to ingest")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_public_sources(conn, locations)
+        await pool.close()
+
+        console.print(
+            f"[green]Loaded {result.sources_loaded} source(s)[/green]: "
+            f"{', '.join(result.source_ids)}"
+        )
+        console.print(
+            "Rows written: "
+            f"{result.skills_upserted} skills, "
+            f"{result.scans_inserted} scans, "
+            f"{result.github_profiles_applied} GitHub profile updates"
+        )
+
+    _run_async(_ingest_public())
+
+
+@main.command("ingest-public-api")
+@click.option("--koi-url", type=str, help="Koi API URL")
+@click.option("--clawhub-url", type=str, help="ClawHub metadata URL")
+@click.option("--skills-sh-snyk-url", type=str, help="skills.sh Snyk URL")
+@click.option("--skills-sh-socket-url", type=str, help="skills.sh Socket URL")
+@click.option("--skills-sh-gen-url", type=str, help="skills.sh Gen URL")
+@click.option("--clawsecure-url", type=str, help="ClawSecure URL")
+@click.option("--aguara-url", type=str, help="Aguara Watch URL")
+@click.option(
+    "--github-graphql-url",
+    type=str,
+    help="GitHub GraphQL URL",
+)
+@click.option(
+    "--github-token",
+    type=str,
+    help="GitHub token override (otherwise use GITHUB_TOKEN)",
+)
+@click.option(
+    "--github-login",
+    "github_logins",
+    multiple=True,
+    help="GitHub login to fetch; may be repeated or comma-separated",
+)
+def ingest_public_api(
+    koi_url: str | None,
+    clawhub_url: str | None,
+    skills_sh_snyk_url: str | None,
+    skills_sh_socket_url: str | None,
+    skills_sh_gen_url: str | None,
+    clawsecure_url: str | None,
+    aguara_url: str | None,
+    github_graphql_url: str | None,
+    github_token: str | None,
+    github_logins: tuple[str, ...],
+) -> None:
+    """Fetch public APIs directly and ingest them into Postgres."""
+
+    async def _ingest_public_api():
+        from agent_rep.ingest.service import ingest_public_api_sources
+
+        config = _build_public_api_config(
+            koi_url=koi_url,
+            clawhub_url=clawhub_url,
+            skills_sh_snyk_url=skills_sh_snyk_url,
+            skills_sh_socket_url=skills_sh_socket_url,
+            skills_sh_gen_url=skills_sh_gen_url,
+            clawsecure_url=clawsecure_url,
+            aguara_url=aguara_url,
+            github_graphql_url=github_graphql_url,
+            github_token=github_token,
+            github_logins=github_logins,
+        )
+        if not config.configured():
+            raise click.ClickException("Configure at least one API source to ingest")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_public_api_sources(conn, config)
+        await pool.close()
+
+        console.print(
+            f"[green]Fetched {result.sources_loaded} API source(s)[/green]: "
+            f"{', '.join(result.source_ids)}"
+        )
+        console.print(
+            "Rows written: "
+            f"{result.skills_upserted} skills, "
+            f"{result.scans_inserted} scans, "
+            f"{result.github_profiles_applied} GitHub profile updates"
+        )
+
+    _run_async(_ingest_public_api())
+
+
+@main.command("week2-report")
+@click.option(
+    "--holdout-only/--all-labeled",
+    default=False,
+    help="Use only holdout-labeled skills instead of all MALICIOUS/SAFE rows",
+)
+@click.option("--output", type=click.Path(), help="Optional file to write the report to")
+def week2_report(holdout_only: bool, output: str | None) -> None:
+    """Run the DB-backed Week 2 report."""
+
+    async def _week2_report():
+        from agent_rep.analysis.experiment import (
+            render_week2_report,
+            run_week2_experiment_from_db,
+        )
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            report = await run_week2_experiment_from_db(
+                conn,
+                holdout_only=holdout_only,
+            )
+        await pool.close()
+
+        rendered = render_week2_report(report)
+        if output:
+            Path(output).write_text(f"{rendered}\n")
+            console.print(f"[green]Wrote Week 2 report to {output}[/green]")
+        console.print(rendered)
+
+    _run_async(_week2_report())
 
 
 @main.command()

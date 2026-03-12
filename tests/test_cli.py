@@ -10,7 +10,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from click.testing import CliRunner
 
+from agent_rep.analysis.experiment import Week2ExperimentReport
+from agent_rep.analysis.metrics import BinaryMetrics
 from agent_rep.cli import main
+from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
+from agent_rep.ingest.service import PublicIngestResult, SourceProbeResult
 
 
 @pytest.fixture
@@ -113,6 +117,125 @@ class TestExportCommand:
 
         assert result.exit_code == 0
         assert "42 rows" in result.output
+
+
+class TestIngestPublicCommand:
+    def test_ingest_public(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        ingest_result = PublicIngestResult(
+            sources_loaded=2,
+            source_ids=["koi_security_clawdex", "github_profiles"],
+            skills_upserted=10,
+            scans_inserted=4,
+            github_profiles_applied=3,
+            failed_source_ids=[],
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.service.ingest_public_sources",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(
+                main,
+                ["ingest-public", "--koi", "koi.json", "--github-profiles", "github.json"],
+            )
+
+        assert result.exit_code == 0
+        assert "Loaded 2 source(s)" in result.output
+
+
+class TestProbeSourcesCommand:
+    def test_probe_sources(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        probe_result = SourceProbeResult(
+            checks=[
+                DataSourceCheck(
+                    source_id="koi_security_clawdex",
+                    source_type=DataSourceType.PUBLIC_API,
+                    status=DataSourceStatus.AVAILABLE,
+                    skills_covered=824,
+                    notes="ok",
+                )
+            ]
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.service.probe_sources",
+            return_value=probe_result,
+        ):
+            result = runner.invoke(main, ["probe-sources", "--koi-url", "https://example.test"])
+
+        assert result.exit_code == 0
+        assert "Day 0 Source Probe" in result.output
+        assert "koi_security_clawdex" in result.output
+
+
+class TestIngestPublicApiCommand:
+    def test_ingest_public_api(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        ingest_result = PublicIngestResult(
+            sources_loaded=1,
+            source_ids=["koi_security_clawdex"],
+            skills_upserted=10,
+            scans_inserted=0,
+            github_profiles_applied=0,
+            failed_source_ids=[],
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.service.ingest_public_api_sources",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-public-api", "--koi-url", "https://example.test"])
+
+        assert result.exit_code == 0
+        assert "Fetched 1 API source(s)" in result.output
+
+
+class TestWeek2ReportCommand:
+    def test_week2_report(self, runner, mock_pool, tmp_path):
+        get_pool_coro, conn = mock_pool
+        report = Week2ExperimentReport(
+            skill_count=2,
+            malicious_count=1,
+            safe_count=1,
+            aggregated_metrics=BinaryMetrics(
+                recall=1.0,
+                precision=1.0,
+                false_positive_rate=0.0,
+                accuracy=1.0,
+                f1_score=1.0,
+                true_positives=1,
+                false_positives=0,
+                true_negatives=1,
+                false_negatives=0,
+            ),
+            aggregated_recall_ci=(0.2, 1.0),
+            aggregated_fpr_ci=(0.0, 0.8),
+            scanner_metrics={},
+            best_single_scanner=None,
+            best_single_scanner_metrics=None,
+            aggregation_f1_lift=None,
+            layer_f1_scores={},
+            assessment_by_skill={},
+        )
+        output = tmp_path / "week2.txt"
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.analysis.experiment.run_week2_experiment_from_db",
+            return_value=report,
+        ), patch(
+            "agent_rep.analysis.experiment.render_week2_report",
+            return_value="skills=2 malicious=1 safe=1",
+        ):
+            result = runner.invoke(
+                main,
+                ["week2-report", "--holdout-only", "--output", str(output)],
+            )
+
+        assert result.exit_code == 0
+        assert output.read_text().strip() == "skills=2 malicious=1 safe=1"
+        assert "Wrote Week 2 report" in result.output
 
 
 class TestStatsCommand:

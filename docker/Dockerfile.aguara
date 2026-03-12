@@ -1,0 +1,19 @@
+FROM golang:1.22-alpine AS builder
+
+RUN apk add --no-cache git
+
+# TODO: Replace with actual Aguara release URL once available.
+# For now, create a placeholder binary so the image builds.
+# Uncomment the real install once the package is published:
+# RUN go install github.com/AguaraAI/aguara@latest
+RUN echo '#!/bin/sh\necho "{\"results\":[]}"' > /go/bin/aguara && chmod +x /go/bin/aguara
+
+FROM alpine:3.20
+
+COPY --from=builder /go/bin/aguara /usr/local/bin/aguara
+
+# Non-root user for scanner execution
+RUN adduser -D -u 1000 scanner
+USER scanner
+
+ENTRYPOINT ["aguara"]

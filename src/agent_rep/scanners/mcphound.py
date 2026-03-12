@@ -46,7 +46,7 @@ class McpHoundScanner(BaseScanner):
         """Run MCPhound on a skill directory."""
         result = await self._sandbox.run(
             skill_path,
-            ["mcphound", "analyze", "--format", "json", "/skill"],
+            ["analyze", "--format", "json", "/skill"],
         )
 
         findings = self.parse_output(result.stdout)

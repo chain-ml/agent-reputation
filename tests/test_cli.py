@@ -4,8 +4,8 @@ These tests mock the database to avoid requiring a running Postgres instance.
 """
 
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch, MagicMock
 from datetime import datetime
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from click.testing import CliRunner

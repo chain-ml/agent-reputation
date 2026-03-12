@@ -10,18 +10,16 @@ These test the data flow semantics that unit tests miss:
 
 from __future__ import annotations
 
-import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_rep.models import Finding, RiskLayer, Severity, ScanResult
-from agent_rep.scanners.base import BaseScanner, store_result, scan_batch
-
+from agent_rep.models import Finding, RiskLayer, ScanResult, Severity
+from agent_rep.scanners.base import BaseScanner, scan_batch, store_result
 
 # -- A concrete scanner for testing the full flow --
 
@@ -94,13 +92,13 @@ class TestSkillIdPropagation:
     @pytest.mark.asyncio
     async def test_all_adapters_accept_skill_id(self):
         """Every scanner adapter's scan() signature accepts skill_id kwarg."""
+        import inspect
+
         from agent_rep.scanners.aguara_local import AguaraLocalScanner
-        from agent_rep.scanners.cisco_skill import CiscoSkillScanner
         from agent_rep.scanners.cisco_mcp import CiscoMcpScanner
+        from agent_rep.scanners.cisco_skill import CiscoSkillScanner
         from agent_rep.scanners.mcphound import McpHoundScanner
         from agent_rep.scanners.snyk_agent import SnykAgentScanner
-
-        import inspect
 
         for cls in [
             AguaraLocalScanner,

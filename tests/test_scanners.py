@@ -2,15 +2,12 @@
 
 import json
 
-import pytest
-
 from agent_rep.models import Severity
 from agent_rep.scanners.aguara_local import AguaraLocalScanner
-from agent_rep.scanners.cisco_skill import CiscoSkillScanner
 from agent_rep.scanners.cisco_mcp import CiscoMcpScanner
+from agent_rep.scanners.cisco_skill import CiscoSkillScanner
 from agent_rep.scanners.mcphound import McpHoundScanner
 from agent_rep.scanners.snyk_agent import SnykAgentScanner
-
 
 # --- Fixtures: mock scanner output ---
 

@@ -53,7 +53,7 @@ class CiscoSkillScanner(BaseScanner):
         """Run Cisco Skill Scanner on a skill directory."""
         result = await self._sandbox.run(
             skill_path,
-            ["cisco-ai-skill-scanner", "--format", "sarif", "/skill"],
+            ["scan", "--format", "sarif", "--lenient", "/skill"],
         )
 
         findings = self.parse_output(result.stdout)

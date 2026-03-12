@@ -80,7 +80,7 @@ class AguaraLocalScanner(BaseScanner):
     async def _scan_docker(self, skill_path: Path):
         """Run via Docker sandbox."""
         return await self._sandbox.run(
-            skill_path, ["aguara", "scan", "--format", "json", "/skill"]
+            skill_path, ["scan", "--format", "json", "/skill"]
         )
 
     async def _scan_nsjail(self, skill_path: Path):

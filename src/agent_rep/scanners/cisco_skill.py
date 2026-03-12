@@ -49,7 +49,7 @@ class CiscoSkillScanner(BaseScanner):
     def __init__(self):
         self._sandbox = DockerSandbox(image=CISCO_SKILL_IMAGE)
 
-    async def scan(self, skill_path: Path) -> ScanResult:
+    async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run Cisco Skill Scanner on a skill directory."""
         result = await self._sandbox.run(
             skill_path,
@@ -64,7 +64,7 @@ class CiscoSkillScanner(BaseScanner):
             raw_output = {"stdout": result.stdout, "stderr": result.stderr}
 
         return self._make_result(
-            skill_id=str(skill_path),
+            skill_id=skill_id or str(skill_path),
             findings=findings,
             raw_output=raw_output,
         )

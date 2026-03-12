@@ -43,7 +43,7 @@ class CiscoMcpScanner(BaseScanner):
         self._sandbox = DockerSandbox(image=CISCO_MCP_IMAGE)
         self._llm_api_key = llm_api_key
 
-    async def scan(self, skill_path: Path) -> ScanResult:
+    async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run Cisco MCP Scanner on a skill directory."""
         cmd = ["mcp-scanner", "--format", "json", "/skill"]
 
@@ -66,7 +66,7 @@ class CiscoMcpScanner(BaseScanner):
             raw_output = {"stdout": result.stdout, "stderr": result.stderr}
 
         return self._make_result(
-            skill_id=str(skill_path),
+            skill_id=skill_id or str(skill_path),
             findings=findings,
             raw_output=raw_output,
         )

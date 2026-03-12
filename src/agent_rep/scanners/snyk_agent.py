@@ -53,7 +53,7 @@ class SnykAgentScanner(BaseScanner):
             extra_flags=["-e", f"SNYK_TOKEN={token}"] if token else [],
         )
 
-    async def scan(self, skill_path: Path) -> ScanResult:
+    async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run Snyk Agent Scan on a skill directory."""
         result = await self._sandbox.run(
             skill_path,
@@ -69,7 +69,7 @@ class SnykAgentScanner(BaseScanner):
             raw_output = {"stdout": result.stdout, "stderr": result.stderr}
 
         return self._make_result(
-            skill_id=str(skill_path),
+            skill_id=skill_id or str(skill_path),
             findings=findings,
             raw_output=raw_output,
         )

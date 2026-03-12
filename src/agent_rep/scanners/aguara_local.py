@@ -56,7 +56,7 @@ class AguaraLocalScanner(BaseScanner):
 
         self._sandbox = DockerSandbox(image=AGUARA_IMAGE)
 
-    async def scan(self, skill_path: Path) -> ScanResult:
+    async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run Aguara on a skill directory."""
         if self._use_nsjail:
             result = await self._scan_nsjail(skill_path)
@@ -72,7 +72,7 @@ class AguaraLocalScanner(BaseScanner):
             raw_output = {"stdout": raw, "stderr": result.stderr}
 
         return self._make_result(
-            skill_id=str(skill_path),
+            skill_id=skill_id or str(skill_path),
             findings=findings,
             raw_output=raw_output,
         )

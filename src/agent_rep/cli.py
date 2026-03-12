@@ -134,7 +134,11 @@ def check(skill_name: str) -> None:
 @main.command()
 @click.argument("skill_path", type=click.Path(exists=True))
 @click.option("--scanner", "-s", required=True, help="Scanner name to use")
-def scan(skill_path: str, scanner: str) -> None:
+@click.option(
+    "--skill-id", default=None,
+    help="Registry-scoped skill ID (registry:name@version). Required for DB storage.",
+)
+def scan(skill_path: str, scanner: str, skill_id: str | None) -> None:
     """Run a specific scanner on a local skill directory."""
 
     async def _scan():
@@ -142,7 +146,13 @@ def scan(skill_path: str, scanner: str) -> None:
         path = Path(skill_path).resolve()
         console.print(f"Scanning [cyan]{path}[/cyan] with [bold]{scanner}[/bold]...")
 
-        result = await scanner_instance.scan(path)
+        if not skill_id:
+            console.print(
+                "[yellow]Warning: --skill-id not set; results will use path as ID "
+                "and won't join to the skills table.[/yellow]"
+            )
+
+        result = await scanner_instance.scan(path, skill_id=skill_id)
 
         # Display results
         if result.findings:
@@ -201,12 +211,11 @@ def scan_batch(skills_file: str, scanner: str, parallel: int) -> None:
         scanner_instance = _get_scanner(scanner)
 
         pool = await get_pool()
-        async with pool.acquire() as conn:
-            from agent_rep.scanners.base import scan_batch as run_batch
+        from agent_rep.scanners.base import scan_batch as run_batch
 
-            results = await run_batch(
-                skill_ids, scanner_instance, conn, max_parallel=parallel
-            )
+        results = await run_batch(
+            skill_ids, scanner_instance, pool, max_parallel=parallel
+        )
 
         await pool.close()
 

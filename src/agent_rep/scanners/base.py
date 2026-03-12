@@ -120,8 +120,16 @@ class BaseScanner(ABC):
         """Which risk layer this scanner operates at."""
 
     @abstractmethod
-    async def scan(self, skill_path: Path) -> ScanResult:
-        """Run the scanner on a skill directory and return structured results."""
+    async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
+        """Run the scanner on a skill directory and return structured results.
+
+        Args:
+            skill_path: Local filesystem path to the skill directory.
+            skill_id: Registry-scoped identifier (registry:name@version). If not
+                provided, the path string is used as a fallback, but callers should
+                always supply a proper ID for results to join correctly with the
+                skills table.
+        """
 
     @abstractmethod
     def parse_output(self, raw: str) -> list[Finding]:
@@ -190,7 +198,7 @@ async def store_result(conn: asyncpg.Connection, result: ScanResult) -> int:
 async def scan_batch(
     skill_ids: list[str],
     scanner: BaseScanner,
-    conn: asyncpg.Connection,
+    pool: asyncpg.Pool,
     *,
     max_parallel: int = 20,
     skill_path_resolver: callable | None = None,
@@ -200,18 +208,20 @@ async def scan_batch(
     Args:
         skill_ids: List of skill identifiers to scan.
         scanner: The scanner adapter instance.
-        conn: Database connection for skip-logic checks and storing results.
+        pool: Database connection pool. Each concurrent task acquires its own
+            connection, since asyncpg connections are not safe for concurrent
+            in-flight operations.
         max_parallel: Maximum concurrent scans.
         skill_path_resolver: Callable(skill_id) -> Path. If None, skill_id is treated as a path.
     """
     semaphore = asyncio.Semaphore(max_parallel)
-    results: list[ScanResult] = []
 
     async def _scan_one(skill_id: str) -> ScanResult | None:
-        # Skip if recently scanned
-        if not await needs_scan(conn, skill_id, scanner.scanner_name):
-            logger.info("Skipping %s (recently scanned by %s)", skill_id, scanner.scanner_name)
-            return None
+        async with pool.acquire() as conn:
+            # Skip if recently scanned
+            if not await needs_scan(conn, skill_id, scanner.scanner_name):
+                logger.info("Skipping %s (recently scanned by %s)", skill_id, scanner.scanner_name)
+                return None
 
         skill_path = (
             skill_path_resolver(skill_id)
@@ -221,8 +231,9 @@ async def scan_batch(
 
         async with semaphore:
             try:
-                result = await scanner.scan(skill_path)
-                await store_result(conn, result)
+                result = await scanner.scan(skill_path, skill_id=skill_id)
+                async with pool.acquire() as conn:
+                    await store_result(conn, result)
                 logger.info(
                     "Scanned %s: %d findings", skill_id, result.findings_count
                 )
@@ -233,5 +244,4 @@ async def scan_batch(
 
     tasks = [_scan_one(sid) for sid in skill_ids]
     completed = await asyncio.gather(*tasks)
-    results = [r for r in completed if r is not None]
-    return results
+    return [r for r in completed if r is not None]

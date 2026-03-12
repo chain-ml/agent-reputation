@@ -42,7 +42,7 @@ class McpHoundScanner(BaseScanner):
     def __init__(self):
         self._sandbox = DockerSandbox(image=MCPHOUND_IMAGE)
 
-    async def scan(self, skill_path: Path) -> ScanResult:
+    async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run MCPhound on a skill directory."""
         result = await self._sandbox.run(
             skill_path,
@@ -67,7 +67,7 @@ class McpHoundScanner(BaseScanner):
                 risk_score = 1.0 - float(risk_score)
 
         return self._make_result(
-            skill_id=str(skill_path),
+            skill_id=skill_id or str(skill_path),
             findings=findings,
             raw_output=raw_output,
             risk_score=risk_score,

@@ -38,6 +38,7 @@ packages = ["src/agent_rep"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+exclude = ["tests/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]

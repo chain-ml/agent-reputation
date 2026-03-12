@@ -61,7 +61,7 @@ async def build_evidence_chain(
         return None
 
     signals: list[str] = []
-    worst_level = "LOW"
+    worst_level = "CLEAN"
     level_priority = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "CLEAN": 0}
 
     # Scanner signals

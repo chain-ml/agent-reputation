@@ -57,7 +57,7 @@ class SnykAgentScanner(BaseScanner):
         """Run Snyk Agent Scan on a skill directory."""
         result = await self._sandbox.run(
             skill_path,
-            ["snyk", "test", "--json", "/skill"],
+            ["test", "--json", "/skill"],
         )
 
         findings = self.parse_output(result.stdout)

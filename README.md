@@ -13,15 +13,52 @@ uv sync                          # install deps
 uv sync --extra analysis         # + ML/analysis deps
 uv sync --extra dev              # + test/lint deps
 
-# Set up Postgres
+# Set up Postgres (native tools)
 createdb agent_rep
 psql agent_rep < src/migrations/001_initial.sql
 
 # Configure
 cp .env.example .env             # edit with your DATABASE_URL, API tokens
+set -a; source .env; set +a      # load env vars into your shell
 
 # Run CLI
 uv run agent-rep check <skill-name>
+```
+
+### Quick Start - Docker Postgres
+
+Use this path if you do not have local Postgres client tools such as `createdb` or `psql`.
+
+```bash
+uv sync
+uv sync --extra analysis
+uv sync --extra dev
+
+# Start Postgres in Docker
+docker run --name agent-rep-pg \
+  -e POSTGRES_DB=agent_rep \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  -d postgres:16-alpine
+
+# Apply schema
+docker exec -i agent-rep-pg \
+  psql -U postgres -d agent_rep < src/migrations/001_initial.sql
+
+# Configure the app to use the container
+export DATABASE_URL='postgresql://postgres:postgres@localhost:5432/agent_rep'
+cp .env.example .env
+set -a; source .env; set +a
+
+# Run CLI
+uv run agent-rep check <skill-name>
+```
+
+To stop and remove the container later:
+
+```bash
+docker rm -f agent-rep-pg
 ```
 
 ## Architecture

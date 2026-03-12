@@ -28,15 +28,25 @@ from agent_rep.ingest.pipeline import (
     build_skills_sh_batch,
     merge_batches,
 )
-from agent_rep.ingest.repository import load_labeled_skill_dataset, persist_public_batch
+from agent_rep.ingest.repository import (
+    load_holdout_review_package,
+    load_holdout_status,
+    load_labeled_skill_dataset,
+    persist_public_batch,
+)
 from agent_rep.ingest.service import ingest_public_api_sources, ingest_public_sources, probe_sources
 from agent_rep.models import RiskLayer
 
 
 class FakeConnection:
-    def __init__(self, rows: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        rows: list[dict] | None = None,
+        row: dict | None = None,
+    ) -> None:
         self.executed: list[tuple[str, tuple[object, ...]]] = []
         self.rows = rows or []
+        self.row = row
 
     async def execute(self, sql: str, *args: object) -> None:
         self.executed.append((sql, args))
@@ -44,6 +54,10 @@ class FakeConnection:
     async def fetch(self, sql: str, *args: object) -> list[dict]:
         self.executed.append((sql, args))
         return self.rows
+
+    async def fetchrow(self, sql: str, *args: object) -> dict | None:
+        self.executed.append((sql, args))
+        return self.row
 
 
 def test_public_source_batch_builders_cover_skills_scans_and_profiles() -> None:
@@ -191,6 +205,7 @@ async def test_load_labeled_skill_dataset_rehydrates_scan_rows() -> None:
                 ],
                 "raw_output": {"source": "test"},
                 "ground_truth_label": "MALICIOUS",
+                "ground_truth_derived_from": [],
             }
         ]
     )
@@ -325,6 +340,7 @@ async def test_run_week2_experiment_from_db_uses_loaded_dataset() -> None:
                 ],
                 "raw_output": {"source": "test"},
                 "ground_truth_label": "MALICIOUS",
+                "ground_truth_derived_from": [],
             },
             {
                 "skill_id": "clawhub:safe-weather@1.0.0",
@@ -339,6 +355,7 @@ async def test_run_week2_experiment_from_db_uses_loaded_dataset() -> None:
                 "findings": [],
                 "raw_output": {"source": "test"},
                 "ground_truth_label": "SAFE",
+                "ground_truth_derived_from": [],
             },
         ]
     )
@@ -347,6 +364,134 @@ async def test_run_week2_experiment_from_db_uses_loaded_dataset() -> None:
 
     assert isinstance(report.aggregated_metrics, BinaryMetrics)
     assert report.skill_count == 2
+
+
+@pytest.mark.asyncio
+async def test_load_labeled_skill_dataset_excludes_scanners_used_to_derive_labels() -> None:
+    conn = FakeConnection(
+        rows=[
+            {
+                "skill_id": "clawhub:banking-helper@1.0.0",
+                "content_hash": "abc",
+                "scanner_name": "clawsecure",
+                "scanner_version": "1.0.0",
+                "risk_layer": "L3_orchestration",
+                "scan_timestamp": datetime(2026, 3, 12, tzinfo=UTC),
+                "risk_score": 0.95,
+                "risk_level": "CRITICAL",
+                "findings_count": 1,
+                "findings": [],
+                "raw_output": {"source": "test"},
+                "ground_truth_label": "MALICIOUS",
+                "ground_truth_derived_from": ["clawsecure"],
+            },
+            {
+                "skill_id": "clawhub:banking-helper@1.0.0",
+                "content_hash": "abc",
+                "scanner_name": "skills_sh_snyk",
+                "scanner_version": "1.0.0",
+                "risk_layer": "L3_orchestration",
+                "scan_timestamp": datetime(2026, 3, 12, tzinfo=UTC),
+                "risk_score": 0.8,
+                "risk_level": "HIGH",
+                "findings_count": 1,
+                "findings": [],
+                "raw_output": {"source": "test"},
+                "ground_truth_label": "MALICIOUS",
+                "ground_truth_derived_from": ["clawsecure"],
+            },
+            {
+                "skill_id": "clawhub:safe-weather@1.0.0",
+                "content_hash": None,
+                "scanner_name": None,
+                "scanner_version": None,
+                "risk_layer": None,
+                "scan_timestamp": None,
+                "risk_score": None,
+                "risk_level": None,
+                "findings_count": None,
+                "findings": None,
+                "raw_output": None,
+                "ground_truth_label": "SAFE",
+                "ground_truth_derived_from": [],
+            },
+        ]
+    )
+
+    dataset, truth = await load_labeled_skill_dataset(
+        conn,
+        holdout_only=False,
+        exclude_ground_truth_derived=True,
+    )
+
+    assert truth == {
+        "clawhub:banking-helper@1.0.0": True,
+        "clawhub:safe-weather@1.0.0": False,
+    }
+    assert [scan.scanner_name for scan in dataset["clawhub:banking-helper@1.0.0"]] == [
+        "skills_sh_snyk"
+    ]
+    assert "clawhub:safe-weather@1.0.0" not in dataset
+
+
+@pytest.mark.asyncio
+async def test_load_holdout_status_summarizes_progress() -> None:
+    conn = FakeConnection(
+        row={
+            "holdout_malicious": 4,
+            "holdout_safe": 6,
+            "holdout_total": 10,
+            "reviewed_suspicious": 2,
+            "pending_malicious_candidates": 11,
+            "pending_safe_candidates": 23,
+        }
+    )
+
+    status = await load_holdout_status(conn)
+
+    assert status.holdout_total == 10
+    assert status.holdout_malicious == 4
+    assert status.reviewed_suspicious == 2
+    assert status.pending_safe_candidates == 23
+
+
+@pytest.mark.asyncio
+async def test_load_holdout_review_package_includes_skill_and_scan_context() -> None:
+    conn = FakeConnection(
+        rows=[
+            {
+                "scanner_name": "clawsecure",
+                "risk_layer": "L3_orchestration",
+                "risk_level": "HIGH",
+                "risk_score": 0.9,
+                "findings_count": 2,
+                "scan_timestamp": datetime(2026, 3, 12, tzinfo=UTC),
+                "findings": [],
+            }
+        ],
+        row={
+            "id": "clawhub:bad@1.0.0",
+            "registry": "clawhub",
+            "name": "bad",
+            "version": "1.0.0",
+            "source_url": "https://example.test/bad",
+            "description": "bad skill",
+            "developer_github": "octocat",
+            "dev_github_account_age_days": 5,
+            "dev_github_public_repos": 1,
+            "dev_github_contributions_last_year": 3,
+            "ground_truth_label": "MALICIOUS",
+            "ground_truth_source": "koi_security",
+            "ground_truth_detail": "prompt injection",
+            "ground_truth_derived_from": ["clawsecure"],
+        },
+    )
+
+    review = await load_holdout_review_package(conn, "clawhub:bad@1.0.0")
+
+    assert review.skill_id == "clawhub:bad@1.0.0"
+    assert review.current_ground_truth_label == "MALICIOUS"
+    assert review.scans[0]["scanner_name"] == "clawsecure"
 
 
 def test_build_public_api_clients_includes_github_when_token_and_logins_present() -> None:
@@ -485,6 +630,45 @@ async def test_probe_public_api_sources_maps_status_and_coverage() -> None:
     ]
     assert checks[0].skills_covered == 1
     assert "remaining=4999" in (checks[1].notes or "")
+
+
+@pytest.mark.asyncio
+async def test_probe_public_api_sources_isolates_source_failures() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/graphql":
+            raise httpx.ConnectError("dns failed", request=request)
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(
+        koi_url="https://example.test/koi",
+        github_graphql_url="https://example.test/graphql",
+        github_token="secret",
+        github_logins=("octocat",),
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        checks = await probe_public_api_sources(config, client=client)
+
+    assert [check.source_id for check in checks] == [
+        "koi_security_clawdex",
+        "github_profiles",
+    ]
+    assert checks[0].status == DataSourceStatus.AVAILABLE
+    assert checks[1].status == DataSourceStatus.UNAVAILABLE
+    assert "dns failed" in (checks[1].notes or "")
 
 
 @pytest.mark.asyncio

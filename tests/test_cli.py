@@ -3,6 +3,7 @@
 These tests mock the database to avoid requiring a running Postgres instance.
 """
 
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,7 @@ from agent_rep.analysis.experiment import Week2ExperimentReport
 from agent_rep.analysis.metrics import BinaryMetrics
 from agent_rep.cli import main
 from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
+from agent_rep.ingest.repository import HoldoutCandidate, HoldoutReviewPackage, HoldoutStatus
 from agent_rep.ingest.service import PublicIngestResult, SourceProbeResult
 
 
@@ -217,6 +219,10 @@ class TestWeek2ReportCommand:
             best_single_scanner_metrics=None,
             aggregation_f1_lift=None,
             layer_f1_scores={},
+            layer_coverage={},
+            scanner_coverage={},
+            scanner_calibration={},
+            scanner_score_ranges={},
             assessment_by_skill={},
         )
         output = tmp_path / "week2.txt"
@@ -236,6 +242,140 @@ class TestWeek2ReportCommand:
         assert result.exit_code == 0
         assert output.read_text().strip() == "skills=2 malicious=1 safe=1"
         assert "Wrote Week 2 report" in result.output
+
+
+class TestHoldoutCommands:
+    def test_holdout_export(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        output = tmp_path / "holdout.json"
+        candidates = {
+            "malicious": [
+                HoldoutCandidate(
+                    skill_id="clawhub:bad@1.0.0",
+                    queue="malicious",
+                    source_url="https://example.test/bad",
+                    developer_github="octocat",
+                    dev_github_account_age_days=5,
+                    dev_github_public_repos=1,
+                    current_ground_truth_label="MALICIOUS",
+                    current_ground_truth_source="koi_security",
+                    current_ground_truth_detail="prompt injection",
+                    current_ground_truth_derived_from=["clawsecure"],
+                    scan_count=2,
+                    scanners=["clawsecure"],
+                )
+            ],
+            "safe": [],
+        }
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_holdout_candidates",
+            return_value=candidates,
+        ):
+            result = runner.invoke(main, ["holdout-export", "--output", str(output)])
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert payload["malicious_candidates"][0]["skill_id"] == "clawhub:bad@1.0.0"
+        assert "rubric" in payload
+
+    def test_holdout_apply(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        review_file = tmp_path / "review.json"
+        review_file.write_text(
+            json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "skill_id": "clawhub:bad@1.0.0",
+                            "reviewed_label": "MALICIOUS",
+                            "review_detail": "confirmed exfiltration",
+                            "ground_truth_derived_from": ["manual_trace"],
+                            "include_in_holdout": True,
+                        }
+                    ]
+                }
+            )
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.apply_holdout_decisions",
+            return_value=1,
+        ) as apply_mock:
+            result = runner.invoke(main, ["holdout-apply", str(review_file)])
+
+        assert result.exit_code == 0
+        assert "Applied 1 holdout review decision" in result.output
+        decisions = apply_mock.call_args.args[1]
+        assert decisions[0].skill_id == "clawhub:bad@1.0.0"
+        assert decisions[0].derived_from == ["manual_trace"]
+
+    def test_holdout_review(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        output = tmp_path / "review-context.json"
+        review = HoldoutReviewPackage(
+            skill_id="clawhub:bad@1.0.0",
+            registry="clawhub",
+            name="bad",
+            version="1.0.0",
+            source_url="https://example.test/bad",
+            description="bad skill",
+            developer_github="octocat",
+            dev_github_account_age_days=5,
+            dev_github_public_repos=1,
+            dev_github_contributions_last_year=3,
+            current_ground_truth_label="MALICIOUS",
+            current_ground_truth_source="koi_security",
+            current_ground_truth_detail="prompt injection",
+            current_ground_truth_derived_from=["clawsecure"],
+            scans=[
+                {
+                    "scanner_name": "clawsecure",
+                    "risk_layer": "L3_orchestration",
+                    "risk_level": "HIGH",
+                    "risk_score": 0.9,
+                    "findings_count": 2,
+                    "scan_timestamp": "2026-03-12T00:00:00+00:00",
+                    "findings": [],
+                }
+            ],
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_holdout_review_package",
+            return_value=review,
+        ):
+            result = runner.invoke(
+                main,
+                ["holdout-review", "clawhub:bad@1.0.0", "--output", str(output)],
+            )
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert payload["skill_id"] == "clawhub:bad@1.0.0"
+        assert "Existing Scan Results" in result.output
+
+    def test_holdout_status(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        status = HoldoutStatus(
+            holdout_malicious=4,
+            holdout_safe=6,
+            holdout_total=10,
+            reviewed_suspicious=2,
+            pending_malicious_candidates=11,
+            pending_safe_candidates=23,
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_holdout_status",
+            return_value=status,
+        ):
+            result = runner.invoke(main, ["holdout-status"])
+
+        assert result.exit_code == 0
+        assert "Holdout Status" in result.output
+        assert "Included: 10/30" in result.output
+        assert "Reviewed but excluded as suspicious: 2" in result.output
 
 
 class TestStatsCommand:

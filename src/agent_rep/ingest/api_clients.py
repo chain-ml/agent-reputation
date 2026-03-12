@@ -430,6 +430,22 @@ async def _fetch_source_batch(
         )
 
 
+async def _probe_source(
+    source_client: SourceClient,
+    client: httpx.AsyncClient,
+) -> DataSourceCheck:
+    try:
+        return await source_client.probe(client)
+    except Exception as exc:
+        logger.warning("Failed to probe %s: %s", source_client.source_id, exc)
+        source_type = getattr(source_client, "source_type", DataSourceType.PUBLIC_API)
+        return _failure_check(
+            source_id=source_client.source_id,
+            source_type=source_type,
+            exc=exc,
+        )
+
+
 async def fetch_public_api_outcomes(
     config: PublicApiConfig,
     *,
@@ -477,7 +493,7 @@ async def probe_public_api_sources(
 
     async def _run(active_client: httpx.AsyncClient) -> list[DataSourceCheck]:
         return await asyncio.gather(
-            *[source_client.probe(active_client) for source_client in source_clients]
+            *[_probe_source(source_client, active_client) for source_client in source_clients]
         )
 
     if client is not None:

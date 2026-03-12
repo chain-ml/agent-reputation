@@ -18,6 +18,15 @@ from agent_rep.ingest.repository import persist_public_batch, record_data_source
 
 
 @dataclass(frozen=True)
+class PersistedBatchSummary:
+    """Counts produced by persisting one or more normalized batches."""
+
+    skills_upserted: int
+    scans_inserted: int
+    github_profiles_applied: int
+
+
+@dataclass(frozen=True)
 class PublicIngestResult:
     """Summary of one end-to-end public-source ingest run."""
 
@@ -43,7 +52,7 @@ class SourceProbeResult:
 async def _persist_batches(
     conn: asyncpg.Connection,
     batches,
-) -> PublicIngestResult:
+) -> tuple[list[str], PersistedBatchSummary]:
     source_ids: list[str] = []
     skills_upserted = 0
     scans_inserted = 0
@@ -56,13 +65,26 @@ async def _persist_batches(
         scans_inserted += counts.scans_inserted
         github_profiles_applied += counts.github_profiles_applied
 
-    return PublicIngestResult(
-        sources_loaded=len(source_ids),
-        source_ids=source_ids,
+    return source_ids, PersistedBatchSummary(
         skills_upserted=skills_upserted,
         scans_inserted=scans_inserted,
         github_profiles_applied=github_profiles_applied,
-        failed_source_ids=[],
+    )
+
+
+def _result_from_summary(
+    source_ids: list[str],
+    summary: PersistedBatchSummary,
+    *,
+    failed_source_ids: list[str] | None = None,
+) -> PublicIngestResult:
+    return PublicIngestResult(
+        sources_loaded=len(source_ids),
+        source_ids=source_ids,
+        skills_upserted=summary.skills_upserted,
+        scans_inserted=summary.scans_inserted,
+        github_profiles_applied=summary.github_profiles_applied,
+        failed_source_ids=failed_source_ids or [],
     )
 
 
@@ -76,7 +98,8 @@ async def ingest_public_sources(
     batches = await load_public_batches(locations, client=client)
     if not batches:
         raise ValueError("at least one public source location is required")
-    return await _persist_batches(conn, batches)
+    source_ids, summary = await _persist_batches(conn, batches)
+    return _result_from_summary(source_ids, summary)
 
 
 async def ingest_public_api_sources(
@@ -96,20 +119,17 @@ async def ingest_public_api_sources(
     for check in failed_checks:
         await record_data_source_check(conn, check)
 
-    result = await _persist_batches(conn, batches) if batches else PublicIngestResult(
-        sources_loaded=0,
-        source_ids=[],
-        skills_upserted=0,
-        scans_inserted=0,
-        github_profiles_applied=0,
-        failed_source_ids=[],
-    )
-    return PublicIngestResult(
-        sources_loaded=result.sources_loaded,
-        source_ids=result.source_ids,
-        skills_upserted=result.skills_upserted,
-        scans_inserted=result.scans_inserted,
-        github_profiles_applied=result.github_profiles_applied,
+    if batches:
+        source_ids, summary = await _persist_batches(conn, batches)
+    else:
+        source_ids, summary = [], PersistedBatchSummary(
+            skills_upserted=0,
+            scans_inserted=0,
+            github_profiles_applied=0,
+        )
+    return _result_from_summary(
+        source_ids,
+        summary,
         failed_source_ids=[check.source_id for check in failed_checks],
     )
 

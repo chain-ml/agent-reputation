@@ -23,6 +23,68 @@ class PersistedBatchCounts:
     github_profiles_applied: int
 
 
+@dataclass(frozen=True)
+class HoldoutCandidate:
+    """Candidate skill metadata for manual holdout review."""
+
+    skill_id: str
+    queue: str
+    source_url: str | None
+    developer_github: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
+    current_ground_truth_label: str | None
+    current_ground_truth_source: str | None
+    current_ground_truth_detail: str | None
+    current_ground_truth_derived_from: list[str]
+    scan_count: int
+    scanners: list[str]
+
+
+@dataclass(frozen=True)
+class HoldoutDecision:
+    """One manually reviewed holdout decision to apply to a skill."""
+
+    skill_id: str
+    label: GroundTruthLabel
+    detail: str | None = None
+    derived_from: list[str] | None = None
+    in_holdout_set: bool = True
+
+
+@dataclass(frozen=True)
+class HoldoutStatus:
+    """Current progress toward the Week 2 holdout target."""
+
+    holdout_malicious: int
+    holdout_safe: int
+    holdout_total: int
+    reviewed_suspicious: int
+    pending_malicious_candidates: int
+    pending_safe_candidates: int
+
+
+@dataclass(frozen=True)
+class HoldoutReviewPackage:
+    """Structured review context for one holdout candidate."""
+
+    skill_id: str
+    registry: str
+    name: str
+    version: str | None
+    source_url: str | None
+    description: str | None
+    developer_github: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
+    dev_github_contributions_last_year: int | None
+    current_ground_truth_label: str | None
+    current_ground_truth_source: str | None
+    current_ground_truth_detail: str | None
+    current_ground_truth_derived_from: list[str]
+    scans: list[dict[str, Any]]
+
+
 def _jsonb(value: Any) -> str:
     return json.dumps(value)
 
@@ -240,6 +302,7 @@ async def load_labeled_skill_dataset(
     conn: asyncpg.Connection,
     *,
     holdout_only: bool = False,
+    exclude_ground_truth_derived: bool = False,
 ) -> tuple[dict[str, list[ScanResult]], dict[str, bool]]:
     """Load scan rows plus MALICIOUS/SAFE labels for evaluation."""
     where_clauses = ["skills.ground_truth_label IN ('MALICIOUS', 'SAFE')"]
@@ -249,7 +312,7 @@ async def load_labeled_skill_dataset(
     rows = await conn.fetch(
         f"""
         SELECT
-            scan_results.skill_id,
+            skills.id AS skill_id,
             scan_results.content_hash,
             scan_results.scanner_name,
             scan_results.scanner_version,
@@ -260,17 +323,269 @@ async def load_labeled_skill_dataset(
             scan_results.findings_count,
             scan_results.findings,
             scan_results.raw_output,
-            skills.ground_truth_label
-        FROM scan_results
-        JOIN skills ON skills.id = scan_results.skill_id
+            skills.ground_truth_label,
+            skills.ground_truth_derived_from
+        FROM skills
+        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
         WHERE {' AND '.join(where_clauses)}
-        ORDER BY scan_results.skill_id, scan_results.scan_timestamp
+        ORDER BY skills.id, scan_results.scan_timestamp
         """
     )
 
     dataset: dict[str, list[ScanResult]] = {}
     truth: dict[str, bool] = {}
     for row in rows:
-        dataset.setdefault(row["skill_id"], []).append(row_to_scan_result(row))
-        truth[row["skill_id"]] = row["ground_truth_label"] == GroundTruthLabel.MALICIOUS.value
+        skill_id = row["skill_id"]
+        truth[skill_id] = row["ground_truth_label"] == GroundTruthLabel.MALICIOUS.value
+
+        scanner_name = row.get("scanner_name")
+        if not scanner_name:
+            continue
+
+        derived_from = set(row.get("ground_truth_derived_from") or [])
+        if exclude_ground_truth_derived and scanner_name in derived_from:
+            continue
+
+        dataset.setdefault(skill_id, []).append(row_to_scan_result(row))
     return dataset, truth
+
+
+def _row_to_holdout_candidate(
+    row: asyncpg.Record | dict[str, Any],
+    *,
+    queue: str,
+) -> HoldoutCandidate:
+    return HoldoutCandidate(
+        skill_id=row["id"],
+        queue=queue,
+        source_url=row.get("source_url"),
+        developer_github=row.get("developer_github"),
+        dev_github_account_age_days=row.get("dev_github_account_age_days"),
+        dev_github_public_repos=row.get("dev_github_public_repos"),
+        current_ground_truth_label=row.get("ground_truth_label"),
+        current_ground_truth_source=row.get("ground_truth_source"),
+        current_ground_truth_detail=row.get("ground_truth_detail"),
+        current_ground_truth_derived_from=row.get("ground_truth_derived_from") or [],
+        scan_count=row.get("scan_count") or 0,
+        scanners=list(row.get("scanners") or []),
+    )
+
+
+async def load_holdout_candidates(
+    conn: asyncpg.Connection,
+    *,
+    malicious_limit: int = 15,
+    safe_limit: int = 15,
+) -> dict[str, list[HoldoutCandidate]]:
+    """Load candidate skills for manual holdout review."""
+    base_select = """
+        SELECT
+            skills.id,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.ground_truth_label,
+            skills.ground_truth_source,
+            skills.ground_truth_detail,
+            skills.ground_truth_derived_from,
+            COUNT(scan_results.id) AS scan_count,
+            ARRAY_AGG(DISTINCT scan_results.scanner_name)
+                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+        FROM skills
+        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        WHERE skills.in_holdout_set = FALSE
+    """
+    group_by = """
+        GROUP BY
+            skills.id,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.ground_truth_label,
+            skills.ground_truth_source,
+            skills.ground_truth_detail,
+            skills.ground_truth_derived_from
+    """
+    malicious_rows = await conn.fetch(
+        f"""
+        {base_select}
+          AND skills.ground_truth_label = 'MALICIOUS'
+        {group_by}
+        ORDER BY scan_count DESC, skills.id
+        LIMIT $1
+        """,
+        malicious_limit,
+    )
+    safe_rows = await conn.fetch(
+        f"""
+        {base_select}
+          AND COALESCE(skills.ground_truth_label, 'UNKNOWN') IN ('SAFE', 'UNKNOWN')
+        {group_by}
+        ORDER BY
+            skills.dev_github_public_repos DESC NULLS LAST,
+            skills.dev_github_account_age_days DESC NULLS LAST,
+            scan_count DESC,
+            skills.id
+        LIMIT $1
+        """,
+        safe_limit,
+    )
+    return {
+        "malicious": [
+            _row_to_holdout_candidate(row, queue="malicious")
+            for row in malicious_rows
+        ],
+        "safe": [
+            _row_to_holdout_candidate(row, queue="safe")
+            for row in safe_rows
+        ],
+    }
+
+
+async def apply_holdout_decisions(
+    conn: asyncpg.Connection,
+    decisions: list[HoldoutDecision],
+) -> int:
+    """Persist manual holdout review decisions."""
+    for decision in decisions:
+        await conn.execute(
+            """
+            UPDATE skills
+            SET
+                ground_truth_label = $2,
+                ground_truth_source = 'manual_audit',
+                ground_truth_detail = $3,
+                ground_truth_derived_from = $4::jsonb,
+                in_holdout_set = $5,
+                updated_at = NOW()
+            WHERE id = $1
+            """,
+            decision.skill_id,
+            decision.label.value,
+            decision.detail,
+            _jsonb(decision.derived_from or []),
+            decision.in_holdout_set,
+        )
+    return len(decisions)
+
+
+async def load_holdout_status(conn: asyncpg.Connection) -> HoldoutStatus:
+    """Summarize current holdout progress and remaining candidate backlog."""
+    row = await conn.fetchrow(
+        """
+        SELECT
+            COUNT(*) FILTER (
+                WHERE in_holdout_set = TRUE AND ground_truth_label = 'MALICIOUS'
+            ) AS holdout_malicious,
+            COUNT(*) FILTER (
+                WHERE in_holdout_set = TRUE AND ground_truth_label = 'SAFE'
+            ) AS holdout_safe,
+            COUNT(*) FILTER (
+                WHERE in_holdout_set = TRUE AND ground_truth_label IN ('MALICIOUS', 'SAFE')
+            ) AS holdout_total,
+            COUNT(*) FILTER (
+                WHERE ground_truth_source = 'manual_audit'
+                  AND in_holdout_set = FALSE
+                  AND ground_truth_label = 'SUSPICIOUS'
+            ) AS reviewed_suspicious,
+            COUNT(*) FILTER (
+                WHERE in_holdout_set = FALSE AND ground_truth_label = 'MALICIOUS'
+            ) AS pending_malicious_candidates,
+            COUNT(*) FILTER (
+                WHERE in_holdout_set = FALSE
+                  AND COALESCE(ground_truth_label, 'UNKNOWN') IN ('SAFE', 'UNKNOWN')
+            ) AS pending_safe_candidates
+        FROM skills
+        """
+    )
+    return HoldoutStatus(
+        holdout_malicious=row["holdout_malicious"] or 0,
+        holdout_safe=row["holdout_safe"] or 0,
+        holdout_total=row["holdout_total"] or 0,
+        reviewed_suspicious=row["reviewed_suspicious"] or 0,
+        pending_malicious_candidates=row["pending_malicious_candidates"] or 0,
+        pending_safe_candidates=row["pending_safe_candidates"] or 0,
+    )
+
+
+async def load_holdout_review_package(
+    conn: asyncpg.Connection,
+    skill_id: str,
+) -> HoldoutReviewPackage:
+    """Load one skill plus scan context for manual holdout review."""
+    skill = await conn.fetchrow(
+        """
+        SELECT
+            id,
+            registry,
+            name,
+            version,
+            source_url,
+            description,
+            developer_github,
+            dev_github_account_age_days,
+            dev_github_public_repos,
+            dev_github_contributions_last_year,
+            ground_truth_label,
+            ground_truth_source,
+            ground_truth_detail,
+            ground_truth_derived_from
+        FROM skills
+        WHERE id = $1
+        """,
+        skill_id,
+    )
+    if skill is None:
+        raise ValueError(f"unknown skill_id: {skill_id}")
+
+    scan_rows = await conn.fetch(
+        """
+        SELECT
+            scanner_name,
+            risk_layer,
+            risk_level,
+            risk_score,
+            findings_count,
+            scan_timestamp,
+            findings
+        FROM scan_results
+        WHERE skill_id = $1
+        ORDER BY scan_timestamp DESC, scanner_name
+        """,
+        skill_id,
+    )
+
+    scans = [
+        {
+            "scanner_name": row["scanner_name"],
+            "risk_layer": row["risk_layer"],
+            "risk_level": row["risk_level"],
+            "risk_score": row["risk_score"],
+            "findings_count": row["findings_count"],
+            "scan_timestamp": (
+                row["scan_timestamp"].isoformat() if row["scan_timestamp"] else None
+            ),
+            "findings": row["findings"] or [],
+        }
+        for row in scan_rows
+    ]
+
+    return HoldoutReviewPackage(
+        skill_id=skill["id"],
+        registry=skill["registry"],
+        name=skill["name"],
+        version=skill["version"],
+        source_url=skill["source_url"],
+        description=skill["description"],
+        developer_github=skill["developer_github"],
+        dev_github_account_age_days=skill["dev_github_account_age_days"],
+        dev_github_public_repos=skill["dev_github_public_repos"],
+        dev_github_contributions_last_year=skill["dev_github_contributions_last_year"],
+        current_ground_truth_label=skill["ground_truth_label"],
+        current_ground_truth_source=skill["ground_truth_source"],
+        current_ground_truth_detail=skill["ground_truth_detail"],
+        current_ground_truth_derived_from=skill["ground_truth_derived_from"] or [],
+        scans=scans,
+    )

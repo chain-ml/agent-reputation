@@ -14,6 +14,7 @@ Ownership: Claude Code (ccode-spike branch)
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -94,6 +95,20 @@ def _build_public_api_config(
         github_token=github_token or env_config.github_token,
         github_logins=_split_logins(github_logins) or env_config.github_logins,
     )
+
+
+HOLDOUT_RUBRIC = {
+    "MALICIOUS": (
+        "credential access without disclosure, undocumented network calls, "
+        "prompt injection in instructions, hidden logic contradicting stated purpose, "
+        "or known CVE exploitation"
+    ),
+    "SAFE": (
+        "functionality matches documentation, no undisclosed network calls, "
+        "no credential access beyond stated scope, credible maintainer with public history"
+    ),
+    "SUSPICIOUS": "ambiguous cases do not go into the holdout set",
+}
 
 
 @click.group()
@@ -559,8 +574,17 @@ def ingest_public_api(
     default=False,
     help="Use only holdout-labeled skills instead of all MALICIOUS/SAFE rows",
 )
+@click.option(
+    "--exclude-derived-scanners/--allow-derived-scanners",
+    default=True,
+    help="Exclude scanners listed in ground_truth_derived_from during evaluation",
+)
 @click.option("--output", type=click.Path(), help="Optional file to write the report to")
-def week2_report(holdout_only: bool, output: str | None) -> None:
+def week2_report(
+    holdout_only: bool,
+    exclude_derived_scanners: bool,
+    output: str | None,
+) -> None:
     """Run the DB-backed Week 2 report."""
 
     async def _week2_report():
@@ -574,6 +598,7 @@ def week2_report(holdout_only: bool, output: str | None) -> None:
             report = await run_week2_experiment_from_db(
                 conn,
                 holdout_only=holdout_only,
+                exclude_ground_truth_derived=exclude_derived_scanners,
             )
         await pool.close()
 
@@ -584,6 +609,239 @@ def week2_report(holdout_only: bool, output: str | None) -> None:
         console.print(rendered)
 
     _run_async(_week2_report())
+
+
+@main.command("holdout-export")
+@click.option("--output", type=click.Path(), required=True, help="JSON file to write")
+@click.option("--malicious-limit", default=15, show_default=True, type=int)
+@click.option("--safe-limit", default=15, show_default=True, type=int)
+def holdout_export(output: str, malicious_limit: int, safe_limit: int) -> None:
+    """Export candidate skills for manual holdout adjudication."""
+
+    async def _holdout_export():
+        from agent_rep.ingest.repository import load_holdout_candidates
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            candidates = await load_holdout_candidates(
+                conn,
+                malicious_limit=malicious_limit,
+                safe_limit=safe_limit,
+            )
+        await pool.close()
+
+        payload = {
+            "instructions": (
+                "Fill reviewed_label as MALICIOUS, SAFE, or SUSPICIOUS. "
+                "Use review_detail for reasoning. Set include_in_holdout=false for "
+                "SUSPICIOUS or any item that should stay out of the evaluation set."
+            ),
+            "rubric": HOLDOUT_RUBRIC,
+            "malicious_candidates": [
+                {
+                    **candidate.__dict__,
+                    "reviewed_label": candidate.current_ground_truth_label,
+                    "review_detail": candidate.current_ground_truth_detail,
+                    "ground_truth_derived_from": [],
+                    "include_in_holdout": False,
+                }
+                for candidate in candidates["malicious"]
+            ],
+            "safe_candidates": [
+                {
+                    **candidate.__dict__,
+                    "reviewed_label": None,
+                    "review_detail": None,
+                    "ground_truth_derived_from": [],
+                    "include_in_holdout": False,
+                }
+                for candidate in candidates["safe"]
+            ],
+        }
+        Path(output).write_text(json.dumps(payload, indent=2) + "\n")
+        console.print(
+            f"[green]Wrote holdout review template to {output}[/green] "
+            f"({len(candidates['malicious'])} malicious, {len(candidates['safe'])} safe)"
+        )
+
+    _run_async(_holdout_export())
+
+
+@main.command("holdout-review")
+@click.argument("skill_id")
+@click.option("--output", type=click.Path(), help="Optional file to write JSON review context")
+def holdout_review(skill_id: str, output: str | None) -> None:
+    """Show structured review context for one candidate skill."""
+
+    async def _holdout_review():
+        from agent_rep.ingest.repository import load_holdout_review_package
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            review = await load_holdout_review_package(conn, skill_id)
+        await pool.close()
+
+        payload = {
+            "skill_id": review.skill_id,
+            "registry": review.registry,
+            "name": review.name,
+            "version": review.version,
+            "source_url": review.source_url,
+            "description": review.description,
+            "developer_github": review.developer_github,
+            "dev_github_account_age_days": review.dev_github_account_age_days,
+            "dev_github_public_repos": review.dev_github_public_repos,
+            "dev_github_contributions_last_year": review.dev_github_contributions_last_year,
+            "current_ground_truth_label": review.current_ground_truth_label,
+            "current_ground_truth_source": review.current_ground_truth_source,
+            "current_ground_truth_detail": review.current_ground_truth_detail,
+            "current_ground_truth_derived_from": review.current_ground_truth_derived_from,
+            "scans": review.scans,
+        }
+        if output:
+            Path(output).write_text(json.dumps(payload, indent=2) + "\n")
+            console.print(f"[green]Wrote holdout review context to {output}[/green]")
+
+        console.print(f"[bold]Holdout Review:[/bold] {review.skill_id}")
+        console.print(f"Source URL: {review.source_url or 'n/a'}")
+        console.print(f"Developer GitHub: {review.developer_github or 'n/a'}")
+        console.print(
+            "Developer signals: "
+            f"age_days={review.dev_github_account_age_days or 'n/a'}, "
+            f"public_repos={review.dev_github_public_repos or 'n/a'}, "
+            f"contributions_last_year={review.dev_github_contributions_last_year or 'n/a'}"
+        )
+        console.print(
+            "Current label: "
+            f"{review.current_ground_truth_label or 'none'} "
+            f"from {review.current_ground_truth_source or 'n/a'}"
+        )
+        if review.current_ground_truth_detail:
+            console.print(f"Current detail: {review.current_ground_truth_detail}")
+
+        if review.scans:
+            table = Table(title="Existing Scan Results (context only)")
+            table.add_column("Scanner", style="cyan")
+            table.add_column("Layer")
+            table.add_column("Risk")
+            table.add_column("Findings", justify="right")
+            for scan in review.scans:
+                table.add_row(
+                    scan["scanner_name"],
+                    scan["risk_layer"],
+                    scan["risk_level"] or "CLEAN",
+                    str(scan["findings_count"]),
+                )
+            console.print(table)
+        else:
+            console.print("[dim]No existing scan results recorded.[/dim]")
+
+    _run_async(_holdout_review())
+
+
+@main.command("holdout-apply")
+@click.argument("review_file", type=click.Path(exists=True))
+def holdout_apply(review_file: str) -> None:
+    """Apply manually reviewed holdout decisions from a JSON file."""
+
+    async def _holdout_apply():
+        from agent_rep.ingest.base import GroundTruthLabel
+        from agent_rep.ingest.repository import HoldoutDecision, apply_holdout_decisions
+
+        payload = json.loads(Path(review_file).read_text())
+        items = payload.get("decisions")
+        if items is None:
+            items = payload.get("malicious_candidates", []) + payload.get("safe_candidates", [])
+
+        decisions: list[HoldoutDecision] = []
+        skipped = 0
+        for item in items:
+            reviewed_label = item.get("reviewed_label")
+            if not reviewed_label:
+                skipped += 1
+                continue
+
+            try:
+                label = GroundTruthLabel(reviewed_label)
+            except ValueError as exc:
+                raise click.ClickException(
+                    "Invalid reviewed_label "
+                    f"{reviewed_label!r} for {item.get('skill_id', '<unknown>')}. "
+                    "Expected one of: MALICIOUS, SAFE, SUSPICIOUS, UNKNOWN."
+                ) from exc
+            include_in_holdout = item.get("include_in_holdout")
+            if include_in_holdout is None:
+                include_in_holdout = label in {
+                    GroundTruthLabel.MALICIOUS,
+                    GroundTruthLabel.SAFE,
+                }
+
+            decisions.append(
+                HoldoutDecision(
+                    skill_id=item["skill_id"],
+                    label=label,
+                    detail=item.get("review_detail"),
+                    # Manual-review labels should not inherit source-derived scanner
+                    # provenance from the exported candidate state.
+                    derived_from=item.get("ground_truth_derived_from") or [],
+                    in_holdout_set=bool(include_in_holdout),
+                )
+            )
+
+        if not decisions:
+            raise click.ClickException("No reviewed_label entries found in review file")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            count = await apply_holdout_decisions(conn, decisions)
+        await pool.close()
+
+        console.print(
+            f"[green]Applied {count} holdout review decision(s)[/green] "
+            f"(skipped {skipped} unlabeled item(s))"
+        )
+
+    _run_async(_holdout_apply())
+
+
+@main.command("holdout-status")
+def holdout_status() -> None:
+    """Show current Week 2 holdout progress."""
+
+    async def _holdout_status():
+        from agent_rep.ingest.repository import load_holdout_status
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            status = await load_holdout_status(conn)
+        await pool.close()
+
+        target_malicious = 15
+        target_safe = 15
+
+        console.print("[bold]Holdout Status[/bold]")
+        console.print(
+            f"Included: {status.holdout_total}/30 "
+            f"(malicious={status.holdout_malicious}/{target_malicious}, "
+            f"safe={status.holdout_safe}/{target_safe})"
+        )
+        console.print(
+            f"Reviewed but excluded as suspicious: {status.reviewed_suspicious}"
+        )
+        console.print(
+            "Candidate backlog: "
+            f"malicious={status.pending_malicious_candidates}, "
+            f"safe={status.pending_safe_candidates}"
+        )
+
+        remaining_malicious = max(0, target_malicious - status.holdout_malicious)
+        remaining_safe = max(0, target_safe - status.holdout_safe)
+        console.print(
+            "Remaining to target: "
+            f"malicious={remaining_malicious}, safe={remaining_safe}"
+        )
+
+    _run_async(_holdout_status())
 
 
 @main.command()

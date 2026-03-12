@@ -9,7 +9,12 @@ from agent_rep.models import Finding, RiskLayer, Severity
 
 
 def parse_aguara_result(payload: dict[str, Any]):
-    """Normalize Aguara output into a `ScanResult`."""
+    """Normalize Aguara output into a `ScanResult`.
+
+    Aguara payloads have been observed using both `results` and `findings`
+    envelopes across different integration modes, so accept either.
+    """
+    raw_findings = payload.get("results") or payload.get("findings") or []
     findings = [
         Finding(
             category=item.get("rule_id", "aguara_rule"),
@@ -17,7 +22,7 @@ def parse_aguara_result(payload: dict[str, Any]):
             description=item.get("message") or item.get("description") or "No description provided",
             evidence=item.get("evidence"),
         )
-        for item in payload.get("findings", [])
+        for item in raw_findings
     ]
     skill_id = normalize_skill_id(
         payload.get("registry", "unknown"),

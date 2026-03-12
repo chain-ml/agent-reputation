@@ -52,7 +52,9 @@ def rows_to_matrix(rows: list[FeatureRow]) -> tuple[list[str], list[list[float]]
 
     if any(label is None for label in labels):
         return feature_names, matrix, None
-    return feature_names, matrix, [int(label) for label in labels if label is not None]
+
+    assert all(label is not None for label in labels)
+    return feature_names, matrix, [int(label) for label in labels]
 
 
 def train_xgboost_classifier(rows: list[FeatureRow]):

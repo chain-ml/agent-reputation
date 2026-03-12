@@ -30,7 +30,8 @@ def assign_risk_level(score: float, scans: list[ScanResult]) -> tuple[RiskLevel,
 
     layers_scanned = {scan.risk_layer for scan in scans}
     if score > 0.7:
-        return RiskLevel.HIGH, summarize_top_signals(scans, limit=2)
+        explanation = summarize_top_signals(scans, limit=2) or "Elevated aggregate risk score"
+        return RiskLevel.HIGH, explanation
     if score > 0.4 or len(layers_scanned) < 2:
         return RiskLevel.MEDIUM, summarize_top_signals(scans, limit=2) or "Incomplete scan coverage"
 

@@ -11,6 +11,21 @@ from pydantic import BaseModel, Field
 
 from agent_rep.models import Finding, RiskLayer, ScanResult, Severity
 
+SEVERITY_ORDER: dict[Severity, int] = {
+    Severity.CLEAN: 0,
+    Severity.LOW: 1,
+    Severity.MEDIUM: 2,
+    Severity.HIGH: 3,
+    Severity.CRITICAL: 4,
+}
+
+SEVERITY_SCORE_FLOORS: tuple[tuple[float, Severity], ...] = (
+    (1.0, Severity.CRITICAL),
+    (0.8, Severity.HIGH),
+    (0.5, Severity.MEDIUM),
+    (0.0, Severity.LOW),
+)
+
 
 class GroundTruthLabel(StrEnum):
     MALICIOUS = "MALICIOUS"
@@ -87,17 +102,16 @@ def canonical_skill_id(content_hash: str | None, fallback_id: str) -> str:
 
 
 def severity_from_score(score: float | None) -> Severity | None:
-    """Convert a normalized numeric score to the closest severity bucket."""
+    """Convert a normalized numeric score to the closest severity bucket.
+
+    The thresholds intentionally align with the normalized severity scores used
+    by the analysis pipeline so score-only scanners round-trip consistently.
+    """
     if score is None:
         return None
-    if score >= 0.9:
-        return Severity.CRITICAL
-    if score >= 0.7:
-        return Severity.HIGH
-    if score >= 0.4:
-        return Severity.MEDIUM
-    if score > 0:
-        return Severity.LOW
+    for floor, severity in SEVERITY_SCORE_FLOORS:
+        if score >= floor:
+            return severity
     return Severity.CLEAN
 
 
@@ -117,7 +131,7 @@ def build_scan_result(
     findings = findings or []
     risk_level = severity_from_score(risk_score)
     if findings:
-        highest = max(findings, key=lambda finding: finding.severity.value)
+        highest = max(findings, key=lambda finding: SEVERITY_ORDER[finding.severity])
         if risk_level is None or highest.severity in {Severity.CRITICAL, Severity.HIGH}:
             risk_level = highest.severity
 

@@ -17,7 +17,7 @@ from agent_rep.ingest.github_profiles import parse_github_profile
 from agent_rep.ingest.koi_security import parse_koi_skill
 from agent_rep.ingest.npm_metadata import parse_npm_package_metadata
 from agent_rep.ingest.skills_sh import parse_skills_sh_audit
-from agent_rep.models import RiskLayer
+from agent_rep.models import RiskLayer, Severity
 
 
 def test_base_helpers_are_stable() -> None:
@@ -143,6 +143,31 @@ def test_parse_aguara_and_npm_metadata() -> None:
         }
     )
     assert metadata["maintainer_count"] == 2
+
+
+def test_parse_aguara_results_envelope_and_severity_order() -> None:
+    scan = parse_aguara_result(
+        {
+            "registry": "clawhub",
+            "name": "Danger Skill",
+            "version": "2.0.0",
+            "results": [
+                {
+                    "rule_id": "AG999",
+                    "severity": "medium",
+                    "message": "Moderate issue",
+                },
+                {
+                    "rule_id": "AG1000",
+                    "severity": "critical",
+                    "message": "Critical issue",
+                },
+            ],
+        }
+    )
+
+    assert scan.findings_count == 2
+    assert scan.risk_level == Severity.CRITICAL
 
 
 def test_build_scan_result_derives_counts() -> None:

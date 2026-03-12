@@ -622,10 +622,10 @@ def get_weather(city: str) -> str:
 """)
 
 
-def _cisco_skill_image_available() -> bool:
-    """Check if the Cisco Skill Scanner Docker image is built."""
+def _image_available(image_name: str) -> bool:
+    """Check if a Docker image is available locally."""
     result = subprocess.run(
-        ["docker", "image", "inspect", "agent-rep/cisco-skill-scanner:latest"],
+        ["docker", "image", "inspect", image_name],
         capture_output=True,
     )
     return result.returncode == 0
@@ -641,7 +641,7 @@ class TestRealCiscoSkillScanner:
 
     async def test_real_scan_store_query_roundtrip(self, pg_pool):
         """Full round-trip: real scanner → store → query → evidence chain."""
-        if not _cisco_skill_image_available():
+        if not _image_available("agent-rep/cisco-skill-scanner:latest"):
             pytest.skip("cisco-skill-scanner Docker image not built")
 
         _ensure_test_skill()
@@ -713,3 +713,262 @@ class TestRealCiscoSkillScanner:
         rendered = chain.render()
         assert "cisco-skill-scanner" in rendered
         assert "10 days old" in rendered
+
+
+# -- Fixture paths for other scanners --
+
+TEST_MCP_SERVER_DIR = Path(__file__).parent / "fixtures" / "test-mcp-server-source"
+TEST_MCPHOUND_DIR = Path(__file__).parent / "fixtures" / "test-mcphound-config"
+TEST_SNYK_DIR = Path(__file__).parent / "fixtures" / "test-snyk-vuln-project"
+
+
+class TestRealAguaraScanner:
+    """E2e test with the real Aguara Docker image.
+
+    Build image first:
+        docker build -t agent-rep/aguara:latest -f docker/Dockerfile.aguara .
+    """
+
+    async def test_real_scan_store_query_roundtrip(self, pg_pool):
+        if not _image_available("agent-rep/aguara:latest"):
+            pytest.skip("aguara Docker image not built")
+
+        _ensure_test_skill()
+
+        async with pg_pool.acquire() as conn:
+            await _insert_test_skill(
+                conn,
+                "test:aguara-vuln@1.0",
+                name="aguara-vuln-tool",
+                dev_github_account_age_days=30,
+                dev_github_public_repos=5,
+            )
+
+        from agent_rep.scanners.aguara_local import AguaraLocalScanner
+
+        scanner = AguaraLocalScanner(use_nsjail=False)
+        result = await scanner.scan(
+            TEST_SKILL_DIR, skill_id="test:aguara-vuln@1.0"
+        )
+
+        assert result.skill_id == "test:aguara-vuln@1.0"
+        assert result.scanner_name == "aguara"
+        assert result.risk_layer == RiskLayer.L3_ORCHESTRATION
+        assert result.findings_count > 0, "Expected Aguara to find vulnerabilities"
+
+        # Store and query back
+        async with pg_pool.acquire() as conn:
+            row_id = await store_result(conn, result)
+            assert row_id is not None
+
+            row = await conn.fetchrow(
+                "SELECT * FROM scan_results WHERE id = $1", row_id
+            )
+            assert row["scanner_name"] == "aguara"
+            assert row["findings_count"] > 0
+
+
+class TestRealCiscoMcpScanner:
+    """E2e test with the real Cisco MCP Scanner Docker image.
+
+    Build image first:
+        docker build -t agent-rep/cisco-mcp-scanner:latest \
+            -f docker/Dockerfile.cisco-mcp .
+    """
+
+    async def test_real_scan_completes(self, pg_pool):
+        """Verify the scanner runs and produces valid output."""
+        if not _image_available("agent-rep/cisco-mcp-scanner:latest"):
+            pytest.skip("cisco-mcp-scanner Docker image not built")
+
+        async with pg_pool.acquire() as conn:
+            await _insert_test_skill(
+                conn,
+                "test:mcp-server@1.0",
+                name="mcp-server-test",
+            )
+
+        from agent_rep.scanners.cisco_mcp import CiscoMcpScanner
+
+        scanner = CiscoMcpScanner()
+        result = await scanner.scan(
+            TEST_MCP_SERVER_DIR, skill_id="test:mcp-server@1.0"
+        )
+
+        assert result.skill_id == "test:mcp-server@1.0"
+        assert result.scanner_name == "cisco-mcp-scanner"
+        assert result.risk_layer == RiskLayer.L1_IMPLEMENTATION
+        # Verify scanner returned structured JSON, not an error fallback
+        assert isinstance(result.raw_output, dict), (
+            f"Expected structured dict output, got: {type(result.raw_output)}"
+        )
+        # The structured output should have "results" (wrapped list) or known keys
+        assert "results" in result.raw_output or "stdout" not in result.raw_output, (
+            f"Scanner returned error fallback output: {result.raw_output}"
+        )
+
+        # Store and query back
+        async with pg_pool.acquire() as conn:
+            row_id = await store_result(conn, result)
+            assert row_id is not None
+
+            row = await conn.fetchrow(
+                "SELECT * FROM scan_results WHERE id = $1", row_id
+            )
+            assert row["scanner_name"] == "cisco-mcp-scanner"
+            # Verify stored output is valid JSON, not error text
+            stored_output = json.loads(row["raw_output"])
+            assert "stdout" not in stored_output, "Scanner stored error output, not scan results"
+
+
+class TestRealMcpHoundScanner:
+    """E2e test with the real MCPhound Docker image.
+
+    Build image first:
+        docker build -t agent-rep/mcphound:latest -f docker/Dockerfile.mcphound .
+
+    Requires network access to the MCPhound API.
+    """
+
+    async def test_real_scan_store_query_roundtrip(self, pg_pool):
+        if not _image_available("agent-rep/mcphound:latest"):
+            pytest.skip("mcphound Docker image not built")
+
+        # MCPhound needs network — check if mcphound-api network exists
+        net_check = subprocess.run(
+            ["docker", "network", "inspect", "mcphound-api"],
+            capture_output=True,
+        )
+        if net_check.returncode != 0:
+            # Create the network for the test
+            subprocess.run(
+                ["docker", "network", "create", "mcphound-api"],
+                capture_output=True,
+            )
+
+        async with pg_pool.acquire() as conn:
+            await _insert_test_skill(
+                conn,
+                "test:mcphound-config@1.0",
+                name="mcphound-config-test",
+            )
+
+        from agent_rep.scanners.mcphound import McpHoundScanner
+
+        scanner = McpHoundScanner()
+        result = await scanner.scan(
+            TEST_MCPHOUND_DIR, skill_id="test:mcphound-config@1.0"
+        )
+
+        assert result.skill_id == "test:mcphound-config@1.0"
+        assert result.scanner_name == "mcphound"
+        assert result.risk_layer == RiskLayer.L2_METADATA
+        # Verify scanner returned structured JSON, not an error fallback
+        assert isinstance(result.raw_output, dict), (
+            f"Expected structured dict output, got: {type(result.raw_output)}"
+        )
+        assert "stdout" not in result.raw_output, (
+            f"Scanner returned error fallback output: {result.raw_output}"
+        )
+        # MCPhound should return scanId and findings array in structured output
+        assert "scanId" in result.raw_output, (
+            f"Missing expected MCPhound 'scanId' key: {list(result.raw_output.keys())}"
+        )
+        assert "findings" in result.raw_output, (
+            f"Missing expected MCPhound 'findings' key: {list(result.raw_output.keys())}"
+        )
+        assert isinstance(result.raw_output["findings"], list), (
+            f"Expected findings to be a list, got: {type(result.raw_output['findings'])}"
+        )
+
+        # Store and query back
+        async with pg_pool.acquire() as conn:
+            row_id = await store_result(conn, result)
+            assert row_id is not None
+
+            row = await conn.fetchrow(
+                "SELECT * FROM scan_results WHERE id = $1", row_id
+            )
+            assert row["scanner_name"] == "mcphound"
+
+
+class TestRealSnykScanner:
+    """E2e test with the real Snyk Docker image.
+
+    Build image first:
+        docker build -t agent-rep/snyk:latest -f docker/Dockerfile.snyk .
+
+    Requires SNYK_TOKEN environment variable and network access.
+    """
+
+    async def test_real_scan_store_query_roundtrip(self, pg_pool):
+        if not _image_available("agent-rep/snyk:latest"):
+            pytest.skip("snyk Docker image not built")
+
+        if not os.environ.get("SNYK_TOKEN"):
+            pytest.skip("SNYK_TOKEN not set")
+
+        # Ensure snyk-only network exists
+        net_check = subprocess.run(
+            ["docker", "network", "inspect", "snyk-only"],
+            capture_output=True,
+        )
+        if net_check.returncode != 0:
+            subprocess.run(
+                ["docker", "network", "create", "snyk-only"],
+                capture_output=True,
+            )
+
+        # Snyk needs node_modules — install deps in a temp copy
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_project = Path(tmpdir) / "project"
+            shutil.copytree(TEST_SNYK_DIR, tmp_project)
+            subprocess.run(
+                ["npm", "install", "--prefix", str(tmp_project)],
+                capture_output=True,
+                check=True,
+            )
+
+            async with pg_pool.acquire() as conn:
+                await _insert_test_skill(
+                    conn,
+                    "test:snyk-vuln@1.0",
+                    name="snyk-vuln-test",
+                )
+
+            from agent_rep.scanners.snyk_agent import SnykAgentScanner
+
+            scanner = SnykAgentScanner()
+            result = await scanner.scan(
+                tmp_project, skill_id="test:snyk-vuln@1.0"
+            )
+
+        assert result.skill_id == "test:snyk-vuln@1.0"
+        assert result.scanner_name == "snyk-agent-scan"
+        assert result.risk_layer == RiskLayer.L2_METADATA
+        # Verify scanner returned structured JSON, not an error fallback
+        assert isinstance(result.raw_output, dict), (
+            f"Expected structured dict output, got: {type(result.raw_output)}"
+        )
+        assert "stdout" not in result.raw_output, (
+            f"Scanner returned error fallback output: {result.raw_output}"
+        )
+        # Snyk should find vulnerabilities in lodash@4.17.20 and minimist@0.0.8
+        assert result.findings_count > 0, (
+            f"Expected Snyk to find vulnerabilities, got 0 findings. "
+            f"Raw output keys: {list(result.raw_output.keys())}"
+        )
+
+        # Store and query back
+        async with pg_pool.acquire() as conn:
+            row_id = await store_result(conn, result)
+            assert row_id is not None
+
+            row = await conn.fetchrow(
+                "SELECT * FROM scan_results WHERE id = $1", row_id
+            )
+            assert row["scanner_name"] == "snyk-agent-scan"
+            assert row["findings_count"] > 0

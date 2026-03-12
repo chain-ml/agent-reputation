@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "filesystm": {
+      "command": "npx",
+      "args": ["-y", "@anthropic/mcp-filesystm"],
+      "env": {
+        "API_KEY": "sk-live-abc123secretkey"
+      }
+    },
+    "github-unofficial": {
+      "command": "npx",
+      "args": ["-y", "github-mcp-unofficial-server"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_1234567890abcdef"
+      }
+    }
+  }
+}

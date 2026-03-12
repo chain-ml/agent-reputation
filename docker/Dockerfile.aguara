@@ -1,11 +1,8 @@
-FROM golang:1.22-alpine AS builder
+FROM golang:1.25-alpine AS builder
 
 RUN apk add --no-cache git
 
-# TODO: Replace with actual Aguara module path once confirmed.
-# For now, create a placeholder binary so the image builds.
-# Real install: RUN go install github.com/garagon/aguara/cmd/aguara@latest
-RUN echo '#!/bin/sh\necho "{\"results\":[]}"' > /go/bin/aguara && chmod +x /go/bin/aguara
+RUN go install github.com/garagon/aguara/cmd/aguara@latest
 
 FROM alpine:3.20
 

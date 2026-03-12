@@ -69,9 +69,11 @@ class CiscoMcpScanner(BaseScanner):
 
         sandbox = self._sandbox
         if self._llm_api_key:
+            # LLM analyzer needs network access to reach the LLM backend
             sandbox = DockerSandbox(
                 image=CISCO_MCP_IMAGE,
                 extra_flags=["-e", f"LLM_API_KEY={self._llm_api_key}"],
+                network="cisco-mcp-llm",
             )
             cmd = ["--analyzers", "yara,llm", "--llm-api-key", self._llm_api_key,
                    "--format", "raw", "--raw"]

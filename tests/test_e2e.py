@@ -798,8 +798,14 @@ class TestRealCiscoMcpScanner:
         assert result.skill_id == "test:mcp-server@1.0"
         assert result.scanner_name == "cisco-mcp-scanner"
         assert result.risk_layer == RiskLayer.L1_IMPLEMENTATION
-        # YARA-only scan may not find issues in tool definitions alone
-        assert result.raw_output is not None
+        # Verify scanner returned structured JSON, not an error fallback
+        assert isinstance(result.raw_output, dict), (
+            f"Expected structured dict output, got: {type(result.raw_output)}"
+        )
+        # The structured output should have "results" (wrapped list) or known keys
+        assert "results" in result.raw_output or "stdout" not in result.raw_output, (
+            f"Scanner returned error fallback output: {result.raw_output}"
+        )
 
         # Store and query back
         async with pg_pool.acquire() as conn:
@@ -810,6 +816,9 @@ class TestRealCiscoMcpScanner:
                 "SELECT * FROM scan_results WHERE id = $1", row_id
             )
             assert row["scanner_name"] == "cisco-mcp-scanner"
+            # Verify stored output is valid JSON, not error text
+            stored_output = json.loads(row["raw_output"])
+            assert "stdout" not in stored_output, "Scanner stored error output, not scan results"
 
 
 class TestRealMcpHoundScanner:
@@ -854,12 +863,23 @@ class TestRealMcpHoundScanner:
         assert result.skill_id == "test:mcphound-config@1.0"
         assert result.scanner_name == "mcphound"
         assert result.risk_layer == RiskLayer.L2_METADATA
-
-        # MCPhound should find issues with typosquatted server names and exposed secrets
-        if result.findings_count > 0:
-            categories = [f.category for f in result.findings]
-            # Expect findings for suspicious patterns
-            assert len(categories) > 0
+        # Verify scanner returned structured JSON, not an error fallback
+        assert isinstance(result.raw_output, dict), (
+            f"Expected structured dict output, got: {type(result.raw_output)}"
+        )
+        assert "stdout" not in result.raw_output, (
+            f"Scanner returned error fallback output: {result.raw_output}"
+        )
+        # MCPhound should return scanId and findings array in structured output
+        assert "scanId" in result.raw_output, (
+            f"Missing expected MCPhound 'scanId' key: {list(result.raw_output.keys())}"
+        )
+        assert "findings" in result.raw_output, (
+            f"Missing expected MCPhound 'findings' key: {list(result.raw_output.keys())}"
+        )
+        assert isinstance(result.raw_output["findings"], list), (
+            f"Expected findings to be a list, got: {type(result.raw_output['findings'])}"
+        )
 
         # Store and query back
         async with pg_pool.acquire() as conn:
@@ -929,6 +949,18 @@ class TestRealSnykScanner:
         assert result.skill_id == "test:snyk-vuln@1.0"
         assert result.scanner_name == "snyk-agent-scan"
         assert result.risk_layer == RiskLayer.L2_METADATA
+        # Verify scanner returned structured JSON, not an error fallback
+        assert isinstance(result.raw_output, dict), (
+            f"Expected structured dict output, got: {type(result.raw_output)}"
+        )
+        assert "stdout" not in result.raw_output, (
+            f"Scanner returned error fallback output: {result.raw_output}"
+        )
+        # Snyk should find vulnerabilities in lodash@4.17.20 and minimist@0.0.8
+        assert result.findings_count > 0, (
+            f"Expected Snyk to find vulnerabilities, got 0 findings. "
+            f"Raw output keys: {list(result.raw_output.keys())}"
+        )
 
         # Store and query back
         async with pg_pool.acquire() as conn:
@@ -939,3 +971,4 @@ class TestRealSnykScanner:
                 "SELECT * FROM scan_results WHERE id = $1", row_id
             )
             assert row["scanner_name"] == "snyk-agent-scan"
+            assert row["findings_count"] > 0

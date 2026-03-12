@@ -44,11 +44,13 @@ class DockerSandbox:
         extra_flags: list[str] | None = None,
         timeout: int = SCAN_TIMEOUT_SECONDS,
         network: str | None = None,
+        tmpfs_exec: bool = False,
     ):
         self.image = image
         self.extra_flags = extra_flags or []
         self.timeout = timeout
         self.network = network  # override --network none if scanner needs access
+        self.tmpfs_exec = tmpfs_exec  # use exec instead of noexec for /tmp
 
     def _build_cmd(self, skill_path: Path, scanner_cmd: list[str]) -> list[str]:
         cmd = ["docker", "run"]
@@ -59,6 +61,11 @@ class DockerSandbox:
             # Remove the default --network none
             idx = cmd.index("--network")
             cmd[idx + 1] = self.network
+
+        # Replace default noexec /tmp with exec version (e.g. for Snyk)
+        if self.tmpfs_exec:
+            idx = cmd.index("--tmpfs")
+            cmd[idx + 1] = "/tmp:exec,nosuid,size=256M"
 
         cmd.extend(self.extra_flags)
 

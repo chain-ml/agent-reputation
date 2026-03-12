@@ -51,15 +51,13 @@ class SnykAgentScanner(BaseScanner):
         extra = []
         if token:
             extra.extend(["-e", f"SNYK_TOKEN={token}"])
-        # Override default noexec tmpfs — Snyk extracts and executes binaries
-        extra.extend([
-            "--tmpfs", "/home/scanner:exec,uid=1000,gid=1000",
-            "--tmpfs", "/tmp:exec,nosuid,size=256M",  # override base noexec
-        ])
+        # Snyk extracts and executes binaries in /home/scanner/.cache
+        extra.extend(["--tmpfs", "/home/scanner:exec,uid=1000,gid=1000"])
         self._sandbox = DockerSandbox(
             image=SNYK_IMAGE,
             network="snyk-only",  # Docker network whitelisting api.snyk.io
             extra_flags=extra,
+            tmpfs_exec=True,  # Snyk needs exec on /tmp too
         )
 
     async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:

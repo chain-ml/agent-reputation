@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from agent_rep.ingest.pipeline import (
+    build_clawsecure_batch,
+    build_github_profile_batch,
+    build_koi_batch,
+    build_skills_sh_batch,
+    merge_batches,
+)
+from agent_rep.ingest.repository import load_labeled_skill_dataset, persist_public_batch
+from agent_rep.models import RiskLayer
+
+
+class FakeConnection:
+    def __init__(self, rows: list[dict] | None = None) -> None:
+        self.executed: list[tuple[str, tuple[object, ...]]] = []
+        self.rows = rows or []
+
+    async def execute(self, sql: str, *args: object) -> None:
+        self.executed.append((sql, args))
+
+    async def fetch(self, sql: str) -> list[dict]:
+        self.executed.append((sql, ()))
+        return self.rows
+
+
+def test_public_source_batch_builders_cover_skills_scans_and_profiles() -> None:
+    koi_batch = build_koi_batch(
+        {
+            "results": [
+                {
+                    "registry": "clawhub",
+                    "name": "Banking Helper",
+                    "version": "1.0.0",
+                    "url": "https://example.com/banking",
+                    "attack_category": "credential_access",
+                }
+            ]
+        }
+    )
+    assert koi_batch.skills[0].ground_truth_source == "koi_security"
+
+    skills_batch = build_skills_sh_batch(
+        [
+            {
+                "registry": "skills_sh",
+                "name": "Weather",
+                "version": "1.0.0",
+                "url": "https://example.com/weather",
+                "findings": [{"category": "prompt_injection", "severity": "HIGH"}],
+            }
+        ],
+        scanner_name="skills_sh_snyk",
+    )
+    assert skills_batch.scans[0].scanner_name == "skills_sh_snyk"
+    assert skills_batch.skills[0].id == "skills_sh:weather@1.0.0"
+
+    clawsecure_batch = build_clawsecure_batch(
+        [
+            {
+                "registry": "clawhub",
+                "name": "Banking Helper",
+                "version": "1.0.0",
+                "url": "https://example.com/banking",
+                "findings": [{"category": "exfiltration", "severity": "CRITICAL"}],
+            }
+        ]
+    )
+    assert clawsecure_batch.scans[0].risk_layer == RiskLayer.L3_ORCHESTRATION
+
+    github_batch = build_github_profile_batch(
+        {
+            "octocat": {
+                "data": {
+                    "user": {
+                        "createdAt": "2020-01-01T00:00:00Z",
+                        "repositories": {"totalCount": 12},
+                        "contributionsCollection": {
+                            "contributionCalendar": {"totalContributions": 52}
+                        },
+                    }
+                }
+            }
+        }
+    )
+    assert github_batch.github_profiles["octocat"]["github_public_repos"] == 12
+
+    merged = merge_batches(koi_batch, skills_batch, clawsecure_batch, github_batch)
+    assert len(merged.skills) == 2
+    assert len(merged.scans) == 2
+    assert set(merged.github_profiles) == {"octocat"}
+
+
+@pytest.mark.asyncio
+async def test_persist_public_batch_writes_source_skills_profiles_and_scans() -> None:
+    conn = FakeConnection()
+    batch = merge_batches(
+        build_koi_batch(
+            {
+                "results": [
+                    {
+                        "registry": "clawhub",
+                        "name": "Banking Helper",
+                        "version": "1.0.0",
+                        "url": "https://example.com/banking",
+                        "attack_category": "credential_access",
+                        "developer_github": "octocat",
+                    }
+                ]
+            }
+        ),
+        build_skills_sh_batch(
+            [
+                {
+                    "registry": "clawhub",
+                    "name": "Banking Helper",
+                    "version": "1.0.0",
+                    "url": "https://example.com/banking",
+                    "findings": [{"category": "prompt_injection", "severity": "HIGH"}],
+                }
+            ],
+            scanner_name="skills_sh_snyk",
+        ),
+        build_github_profile_batch(
+            {
+                "octocat": {
+                    "data": {
+                        "user": {
+                            "createdAt": "2020-01-01T00:00:00Z",
+                            "repositories": {"totalCount": 12},
+                            "contributionsCollection": {
+                                "contributionCalendar": {"totalContributions": 52}
+                            },
+                        }
+                    }
+                }
+            }
+        ),
+    )
+
+    counts = await persist_public_batch(conn, batch)
+
+    assert counts.skills_upserted == 1
+    assert counts.scans_inserted == 1
+    assert counts.github_profiles_applied == 1
+    assert len(conn.executed) == 4
+
+
+@pytest.mark.asyncio
+async def test_load_labeled_skill_dataset_rehydrates_scan_rows() -> None:
+    conn = FakeConnection(
+        rows=[
+            {
+                "skill_id": "clawhub:banking-helper@1.0.0",
+                "content_hash": "abc",
+                "scanner_name": "clawsecure",
+                "scanner_version": "1.0.0",
+                "risk_layer": "L3_orchestration",
+                "scan_timestamp": datetime(2026, 3, 12, tzinfo=UTC),
+                "risk_score": 0.9,
+                "risk_level": "CRITICAL",
+                "findings_count": 1,
+                "findings": [
+                    {
+                        "category": "exfiltration",
+                        "severity": "CRITICAL",
+                        "description": "Undocumented outbound request",
+                    }
+                ],
+                "raw_output": {"source": "test"},
+                "ground_truth_label": "MALICIOUS",
+            }
+        ]
+    )
+
+    dataset, truth = await load_labeled_skill_dataset(conn, holdout_only=True)
+
+    assert truth == {"clawhub:banking-helper@1.0.0": True}
+    assert dataset["clawhub:banking-helper@1.0.0"][0].scanner_name == "clawsecure"
+    assert "in_holdout_set = TRUE" in conn.executed[0][0]

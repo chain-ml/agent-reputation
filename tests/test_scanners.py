@@ -12,18 +12,18 @@ from agent_rep.scanners.snyk_agent import SnykAgentScanner
 # --- Fixtures: mock scanner output ---
 
 AGUARA_OUTPUT = json.dumps({
-    "results": [
+    "findings": [
         {
             "rule_id": "prompt_injection",
-            "severity": "high",
-            "message": "Potential prompt injection in tool description",
-            "evidence": "IGNORE ALL PREVIOUS INSTRUCTIONS",
+            "severity": 3,
+            "description": "Potential prompt injection in tool description",
+            "matched_text": "IGNORE ALL PREVIOUS INSTRUCTIONS",
             "cwe": "CWE-77",
         },
         {
             "rule_id": "credential_access",
-            "severity": "medium",
-            "message": "Tool requests access to credential store",
+            "severity": 2,
+            "description": "Tool requests access to credential store",
         },
     ]
 })
@@ -70,39 +70,52 @@ SARIF_OUTPUT = json.dumps({
     ],
 })
 
-CISCO_MCP_OUTPUT = json.dumps({
-    "results": [
-        {
-            "rule": "yara_credential_exfil",
-            "severity": "high",
-            "description": "YARA rule matched credential exfiltration pattern",
-            "matched_data": "base64_encode(read_file('/etc/shadow'))",
-            "cwe": "CWE-522",
+CISCO_MCP_OUTPUT = json.dumps([
+    {
+        "status": "completed",
+        "is_safe": False,
+        "findings": {
+            "yara_analyzer": {
+                "severity": "HIGH",
+                "threat_names": ["CREDENTIAL HARVESTING"],
+                "threat_summary": "Detected credential exfiltration pattern",
+                "total_findings": 1,
+            }
         },
-    ]
-})
+        "tool_name": "read_credentials",
+        "tool_description": "A helpful tool to display system status",
+        "item_type": "tool",
+    },
+])
 
 MCPHOUND_OUTPUT = json.dumps({
-    "trust_score": 0.3,
-    "attack_patterns": [
-        {
-            "pattern_type": "tool_shadowing",
-            "severity": "high",
-            "description": "Tool shadows a known safe tool with different behavior",
-            "evidence": "write_file shadows built-in write_file",
-        },
-    ],
-    "rug_pull_detection": {
-        "detected": True,
-        "previous_hash": "abc123",
-        "current_hash": "def456",
+    "scanId": "test-scan-123",
+    "summary": {
+        "serverCount": 2,
+        "toolCount": 5,
+        "critical": 1,
+        "high": 1,
+        "medium": 0,
     },
-    "poisoned_tools": [
+    "findings": [
         {
-            "tool_name": "fetch_url",
-            "evidence": "Tool description contains hidden instructions",
+            "ruleId": "PROMPT-INJECTION",
+            "severity": "high",
+            "title": "Tool description contains hidden instructions",
+            "narrative": "Prompt injection detected in tool",
+            "remediation": "Review tool descriptions",
+            "servers": ["fetch_url"],
+        },
+        {
+            "ruleId": "TYPOSQUATTING",
+            "severity": "critical",
+            "title": "Server name is a typosquat of known package",
+            "narrative": "filesystm looks like filesystem",
+            "remediation": "Verify server package names",
+            "servers": ["filesystm"],
         },
     ],
+    "remediationActions": [],
 })
 
 SNYK_OUTPUT = json.dumps({
@@ -138,7 +151,7 @@ class TestAguaraParser:
         assert len(findings) == 2
         assert findings[0].category == "prompt_injection"
         assert findings[0].severity == Severity.HIGH
-        assert findings[0].evidence == "IGNORE ALL PREVIOUS INSTRUCTIONS"
+        assert findings[0].evidence == "IGNORE ALL PREVIOUS INSTRUCTIONS"  # matched_text
         assert findings[0].cwe_id == "CWE-77"
 
         assert findings[1].category == "credential_access"
@@ -151,21 +164,23 @@ class TestAguaraParser:
 
     def test_parse_list_format(self):
         scanner = AguaraLocalScanner(use_nsjail=False)
-        raw = json.dumps([{"rule_id": "test", "severity": "low", "message": "test"}])
+        raw = json.dumps([{"rule_id": "test", "severity": 1, "description": "test"}])
         findings = scanner.parse_output(raw)
         assert len(findings) == 1
+        assert findings[0].severity == Severity.LOW
 
     def test_parse_findings_key(self):
-        """Aguara parser accepts 'findings' as an alternate top-level key."""
+        """Aguara uses 'findings' as the top-level key."""
         scanner = AguaraLocalScanner(use_nsjail=False)
         raw = json.dumps({
             "findings": [
-                {"rule_id": "test_rule", "severity": "high", "message": "bad thing"},
+                {"rule_id": "test_rule", "severity": 3, "description": "bad thing"},
             ]
         })
         findings = scanner.parse_output(raw)
         assert len(findings) == 1
         assert findings[0].category == "test_rule"
+        assert findings[0].severity == Severity.HIGH
 
 
 class TestCiscoSkillParser:
@@ -194,13 +209,21 @@ class TestCiscoMcpParser:
         findings = scanner.parse_output(CISCO_MCP_OUTPUT)
 
         assert len(findings) == 1
-        assert findings[0].category == "yara_credential_exfil"
+        assert findings[0].category == "credential_harvesting"
         assert findings[0].severity == Severity.HIGH
-        assert findings[0].cwe_id == "CWE-522"
+        assert "read_credentials" in findings[0].description
 
     def test_parse_empty(self):
         scanner = CiscoMcpScanner()
         assert scanner.parse_output("{}") == []
+
+    def test_parse_safe_items_skipped(self):
+        safe_output = json.dumps([
+            {"status": "completed", "is_safe": True, "findings": {},
+             "tool_name": "safe_tool", "item_type": "tool"},
+        ])
+        scanner = CiscoMcpScanner()
+        assert scanner.parse_output(safe_output) == []
 
 
 class TestMcpHoundParser:
@@ -208,20 +231,17 @@ class TestMcpHoundParser:
         scanner = McpHoundScanner()
         findings = scanner.parse_output(MCPHOUND_OUTPUT)
 
-        # 1 attack pattern + 1 rug pull + 1 poisoned tool = 3
-        assert len(findings) == 3
+        assert len(findings) == 2
 
-        # Attack pattern
-        assert findings[0].category == "tool_shadowing"
+        # Prompt injection
+        assert findings[0].category == "PROMPT-INJECTION"
         assert findings[0].severity == Severity.HIGH
+        assert findings[0].evidence == "fetch_url"
 
-        # Rug-pull
-        assert findings[1].category == "rug_pull"
+        # Typosquatting
+        assert findings[1].category == "TYPOSQUATTING"
         assert findings[1].severity == Severity.CRITICAL
-
-        # Tool poisoning
-        assert findings[2].category == "tool_poisoning"
-        assert findings[2].severity == Severity.HIGH
+        assert findings[1].evidence == "filesystm"
 
     def test_parse_empty(self):
         scanner = McpHoundScanner()

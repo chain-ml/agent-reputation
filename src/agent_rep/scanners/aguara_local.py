@@ -24,12 +24,21 @@ logger = logging.getLogger(__name__)
 AGUARA_IMAGE = "agent-rep/aguara:latest"
 
 # Severity mapping from Aguara output to our model
+# Aguara uses numeric severity in JSON: 4=critical, 3=high, 2=medium, 1=low, 0=info
 AGUARA_SEVERITY_MAP = {
     "critical": Severity.CRITICAL,
     "high": Severity.HIGH,
     "medium": Severity.MEDIUM,
     "low": Severity.LOW,
     "info": Severity.LOW,
+}
+
+AGUARA_SEVERITY_INT_MAP = {
+    4: Severity.CRITICAL,
+    3: Severity.HIGH,
+    2: Severity.MEDIUM,
+    1: Severity.LOW,
+    0: Severity.LOW,
 }
 
 
@@ -136,13 +145,17 @@ class AguaraLocalScanner(BaseScanner):
             results = data.get("results") or data.get("findings") or []
 
         for item in results:
-            severity_str = item.get("severity", "medium").lower()
+            raw_sev = item.get("severity", "medium")
+            if isinstance(raw_sev, int):
+                severity = AGUARA_SEVERITY_INT_MAP.get(raw_sev, Severity.MEDIUM)
+            else:
+                severity = AGUARA_SEVERITY_MAP.get(str(raw_sev).lower(), Severity.MEDIUM)
             findings.append(
                 Finding(
                     category=item.get("rule_id", item.get("category", "unknown")),
-                    severity=AGUARA_SEVERITY_MAP.get(severity_str, Severity.MEDIUM),
+                    severity=severity,
                     description=item.get("message", item.get("description", "")),
-                    evidence=item.get("evidence", item.get("match", None)),
+                    evidence=item.get("evidence", item.get("matched_text", None)),
                     owasp_category=item.get("owasp", None),
                     cwe_id=item.get("cwe", None),
                 )

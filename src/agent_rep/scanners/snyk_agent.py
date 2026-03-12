@@ -46,11 +46,20 @@ class SnykAgentScanner(BaseScanner):
         if not token:
             logger.warning("SNYK_TOKEN not set; Snyk scans will fail")
 
-        # Snyk needs network access to api.snyk.io
+        # Snyk needs network access to api.snyk.io and writable+exec dirs
+        # for its self-extracting binary cache
+        extra = []
+        if token:
+            extra.extend(["-e", f"SNYK_TOKEN={token}"])
+        # Override default noexec tmpfs — Snyk extracts and executes binaries
+        extra.extend([
+            "--tmpfs", "/home/scanner:exec,uid=1000,gid=1000",
+            "--tmpfs", "/tmp:exec,nosuid,size=256M",  # override base noexec
+        ])
         self._sandbox = DockerSandbox(
             image=SNYK_IMAGE,
             network="snyk-only",  # Docker network whitelisting api.snyk.io
-            extra_flags=["-e", f"SNYK_TOKEN={token}"] if token else [],
+            extra_flags=extra,
         )
 
     async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -22,7 +24,28 @@ from agent_rep.ingest.pipeline import (
 )
 from agent_rep.models import RiskLayer
 
+logger = logging.getLogger(__name__)
+
 BatchBuilder = Callable[[dict[str, Any] | list[dict[str, Any]]], PublicSourceBatch]
+
+
+class SourceClient(Protocol):
+    """Shared interface for API-backed source clients."""
+
+    source_id: str
+
+    async def fetch_batch(self, client: httpx.AsyncClient) -> PublicSourceBatch: ...
+
+    async def probe(self, client: httpx.AsyncClient) -> DataSourceCheck: ...
+
+
+@dataclass(frozen=True)
+class SourceBatchOutcome:
+    """Per-source fetch result used to isolate ingest failures."""
+
+    source_id: str
+    batch: PublicSourceBatch | None = None
+    error: DataSourceCheck | None = None
 
 
 @dataclass(frozen=True)
@@ -74,7 +97,7 @@ class PublicApiConfig:
             github_logins=github_logins,
         )
 
-    def configured(self) -> dict[str, str]:
+    def configured_sources(self) -> dict[str, str]:
         """Return configured endpoint URLs."""
         return {
             source_id: url
@@ -93,6 +116,10 @@ class PublicApiConfig:
             if url
         }
 
+    def configured(self) -> dict[str, str]:
+        """Backward-compatible alias for configured_sources()."""
+        return self.configured_sources()
+
 
 def _status_from_response(response: httpx.Response) -> DataSourceStatus:
     if response.status_code == 401:
@@ -108,6 +135,29 @@ def _auth_headers(token: str | None) -> dict[str, str]:
     if not token:
         return {}
     return {"Authorization": f"Bearer {token}"}
+
+
+def _status_from_exception(exc: Exception) -> DataSourceStatus:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return _status_from_response(exc.response)
+    return DataSourceStatus.UNAVAILABLE
+
+
+def _failure_check(
+    *,
+    source_id: str,
+    source_type: DataSourceType,
+    exc: Exception,
+) -> DataSourceCheck:
+    notes = str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        notes = f"HTTP {exc.response.status_code}"
+    return DataSourceCheck(
+        source_id=source_id,
+        source_type=source_type,
+        status=_status_from_exception(exc),
+        notes=notes,
+    )
 
 
 class JsonApiSourceClient:
@@ -268,9 +318,9 @@ class GitHubProfilesClient:
         )
 
 
-def build_public_api_clients(config: PublicApiConfig) -> list[object]:
+def build_public_api_clients(config: PublicApiConfig) -> list[SourceClient]:
     """Build source clients for all configured URLs."""
-    clients: list[object] = []
+    clients: list[SourceClient] = []
     if config.koi_url:
         clients.append(
             JsonApiSourceClient(
@@ -358,24 +408,61 @@ def build_public_api_clients(config: PublicApiConfig) -> list[object]:
     return clients
 
 
-async def fetch_public_api_batches(
+async def _fetch_source_batch(
+    source_client: SourceClient,
+    client: httpx.AsyncClient,
+) -> SourceBatchOutcome:
+    try:
+        return SourceBatchOutcome(
+            source_id=source_client.source_id,
+            batch=await source_client.fetch_batch(client),
+        )
+    except Exception as exc:
+        logger.warning("Failed to fetch %s: %s", source_client.source_id, exc)
+        source_type = getattr(source_client, "source_type", DataSourceType.PUBLIC_API)
+        return SourceBatchOutcome(
+            source_id=source_client.source_id,
+            error=_failure_check(
+                source_id=source_client.source_id,
+                source_type=source_type,
+                exc=exc,
+            ),
+        )
+
+
+async def fetch_public_api_outcomes(
     config: PublicApiConfig,
     *,
     client: httpx.AsyncClient | None = None,
-) -> list[PublicSourceBatch]:
-    """Fetch normalized batches from configured public APIs."""
+) -> list[SourceBatchOutcome]:
+    """Fetch source batches concurrently while isolating per-source failures."""
     source_clients = build_public_api_clients(config)
     if not source_clients:
         return []
 
-    async def _run(active_client: httpx.AsyncClient) -> list[PublicSourceBatch]:
-        return [await source_client.fetch_batch(active_client) for source_client in source_clients]
+    async def _run(active_client: httpx.AsyncClient) -> list[SourceBatchOutcome]:
+        return await asyncio.gather(
+            *[
+                _fetch_source_batch(source_client, active_client)
+                for source_client in source_clients
+            ]
+        )
 
     if client is not None:
         return await _run(client)
 
     async with httpx.AsyncClient(timeout=30.0) as transient_client:
         return await _run(transient_client)
+
+
+async def fetch_public_api_batches(
+    config: PublicApiConfig,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> list[PublicSourceBatch]:
+    """Fetch normalized batches from configured public APIs."""
+    outcomes = await fetch_public_api_outcomes(config, client=client)
+    return [outcome.batch for outcome in outcomes if outcome.batch is not None]
 
 
 async def probe_public_api_sources(
@@ -389,7 +476,9 @@ async def probe_public_api_sources(
         return []
 
     async def _run(active_client: httpx.AsyncClient) -> list[DataSourceCheck]:
-        return [await source_client.probe(active_client) for source_client in source_clients]
+        return await asyncio.gather(
+            *[source_client.probe(active_client) for source_client in source_clients]
+        )
 
     if client is not None:
         return await _run(client)

@@ -12,6 +12,7 @@ from agent_rep.ingest.api_clients import (
     PublicApiConfig,
     build_public_api_clients,
     fetch_public_api_batches,
+    fetch_public_api_outcomes,
     probe_public_api_sources,
 )
 from agent_rep.ingest.base import DataSourceStatus
@@ -412,6 +413,40 @@ async def test_fetch_public_api_batches_uses_source_specific_clients() -> None:
 
 
 @pytest.mark.asyncio
+async def test_fetch_public_api_outcomes_isolates_source_failures() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/clawsecure":
+            return httpx.Response(500, json={"error": "boom"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(
+        koi_url="https://example.test/koi",
+        clawsecure_url="https://example.test/clawsecure",
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        outcomes = await fetch_public_api_outcomes(config, client=client)
+
+    assert len(outcomes) == 2
+    assert outcomes[0].batch is not None
+    assert outcomes[1].error is not None
+    assert outcomes[1].error.status == DataSourceStatus.UNAVAILABLE
+
+
+@pytest.mark.asyncio
 async def test_probe_public_api_sources_maps_status_and_coverage() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/koi":
@@ -480,6 +515,43 @@ async def test_ingest_public_api_sources_persists_batches_from_clients() -> None
     assert result.sources_loaded == 1
     assert result.source_ids == ["koi_security_clawdex"]
     assert result.skills_upserted == 1
+    assert result.failed_source_ids == []
+
+
+@pytest.mark.asyncio
+async def test_ingest_public_api_sources_records_failures_but_keeps_successes() -> None:
+    conn = FakeConnection()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/clawsecure":
+            return httpx.Response(500, json={"error": "boom"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(
+        koi_url="https://example.test/koi",
+        clawsecure_url="https://example.test/clawsecure",
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await ingest_public_api_sources(conn, config, client=client)
+
+    assert result.sources_loaded == 1
+    assert result.source_ids == ["koi_security_clawdex"]
+    assert result.failed_source_ids == ["clawsecure_api"]
+    assert any("INSERT INTO data_sources" in sql for sql, _ in conn.executed)
 
 
 @pytest.mark.asyncio

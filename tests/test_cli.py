@@ -128,6 +128,7 @@ class TestIngestPublicCommand:
             skills_upserted=10,
             scans_inserted=4,
             github_profiles_applied=3,
+            failed_source_ids=[],
         )
 
         with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
@@ -178,6 +179,7 @@ class TestIngestPublicApiCommand:
             skills_upserted=10,
             scans_inserted=0,
             github_profiles_applied=0,
+            failed_source_ids=[],
         )
 
         with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(

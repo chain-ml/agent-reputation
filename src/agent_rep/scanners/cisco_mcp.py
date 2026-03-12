@@ -45,7 +45,7 @@ class CiscoMcpScanner(BaseScanner):
 
     async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run Cisco MCP Scanner on a skill directory."""
-        cmd = ["scan", "--format", "json", "/skill"]
+        cmd = ["supplychain", "--format", "json", "/skill"]
 
         # If LLM API key is available, enable LLM-as-a-judge
         sandbox = self._sandbox

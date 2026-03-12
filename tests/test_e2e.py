@@ -10,6 +10,8 @@ The test suite manages its own Postgres container lifecycle.
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -26,48 +28,57 @@ from agent_rep.scanners.base import BaseScanner, scan_batch, store_result
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio(loop_scope="session")]
 
 # -- Constants --
+# Use PID-based suffix so parallel runs on the same host don't collide.
 
-PG_CONTAINER_NAME = "agent-rep-e2e-test"
-PG_PORT = 15432  # non-standard port to avoid conflicts
 PG_USER = "testuser"
 PG_PASSWORD = "testpass"
 PG_DB = "agent_rep_test"
-DATABASE_URL = f"postgresql://{PG_USER}:{PG_PASSWORD}@localhost:{PG_PORT}/{PG_DB}"
 
 SCHEMA_PATH = Path(__file__).parent.parent / "src" / "migrations" / "001_initial.sql"
+
+# Mutable module-level state set once per session by the pg_container fixture.
+_pg_container_name: str = ""
+_pg_port: int = 0
+
+
+def _find_free_port() -> int:
+    """Find an available TCP port on localhost."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        return s.getsockname()[1]
 
 
 # -- Postgres container management --
 
 
-def _pg_container_running() -> bool:
+def _pg_container_running(container_name: str) -> bool:
     result = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.Running}}", PG_CONTAINER_NAME],
+        ["docker", "inspect", "-f", "{{.State.Running}}", container_name],
         capture_output=True,
         text=True,
     )
     return result.returncode == 0 and "true" in result.stdout
 
 
-def _start_pg_container():
+def _start_pg_container(container_name: str, port: int):
     """Start a Postgres container for testing."""
-    if _pg_container_running():
+    if _pg_container_running(container_name):
         return
 
     # Remove stale container if exists
     subprocess.run(
-        ["docker", "rm", "-f", PG_CONTAINER_NAME],
+        ["docker", "rm", "-f", container_name],
         capture_output=True,
     )
 
     subprocess.run(
         [
             "docker", "run", "-d",
-            "--name", PG_CONTAINER_NAME,
+            "--name", container_name,
             "-e", f"POSTGRES_USER={PG_USER}",
             "-e", f"POSTGRES_PASSWORD={PG_PASSWORD}",
             "-e", f"POSTGRES_DB={PG_DB}",
-            "-p", f"{PG_PORT}:5432",
+            "-p", f"{port}:5432",
             "postgres:16-alpine",
         ],
         check=True,
@@ -79,7 +90,7 @@ def _start_pg_container():
         try:
             result = subprocess.run(
                 [
-                    "docker", "exec", PG_CONTAINER_NAME,
+                    "docker", "exec", container_name,
                     "pg_isready", "-U", PG_USER,
                 ],
                 capture_output=True,
@@ -93,9 +104,9 @@ def _start_pg_container():
     raise RuntimeError("Postgres container failed to start within 30 seconds")
 
 
-def _stop_pg_container():
+def _stop_pg_container(container_name: str):
     subprocess.run(
-        ["docker", "rm", "-f", PG_CONTAINER_NAME],
+        ["docker", "rm", "-f", container_name],
         capture_output=True,
     )
 
@@ -105,16 +116,25 @@ def _stop_pg_container():
 
 @pytest.fixture(scope="session")
 def pg_container():
-    """Session-scoped: start Postgres container, yield, then tear down."""
-    _start_pg_container()
+    """Session-scoped: start Postgres container, yield, then tear down.
+
+    Uses a PID-suffixed container name and a random free port so that
+    parallel test runs on the same host do not collide.
+    """
+    global _pg_container_name, _pg_port
+    _pg_container_name = f"agent-rep-e2e-{os.getpid()}"
+    _pg_port = _find_free_port()
+
+    _start_pg_container(_pg_container_name, _pg_port)
     yield
-    _stop_pg_container()
+    _stop_pg_container(_pg_container_name)
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def pg_pool(pg_container):
     """Session-scoped connection pool. Applies schema on first use."""
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
+    url = f"postgresql://{PG_USER}:{PG_PASSWORD}@localhost:{_pg_port}/{PG_DB}"
+    pool = await asyncpg.create_pool(url, min_size=2, max_size=5)
 
     # Apply schema
     schema_sql = SCHEMA_PATH.read_text()

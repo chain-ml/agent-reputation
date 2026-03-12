@@ -158,6 +158,18 @@ class TestAguaraParser:
         findings = scanner.parse_output(raw)
         assert len(findings) == 1
 
+    def test_parse_findings_key(self):
+        """Aguara parser accepts 'findings' as an alternate top-level key."""
+        scanner = AguaraLocalScanner(use_nsjail=False)
+        raw = json.dumps({
+            "findings": [
+                {"rule_id": "test_rule", "severity": "high", "message": "bad thing"},
+            ]
+        })
+        findings = scanner.parse_output(raw)
+        assert len(findings) == 1
+        assert findings[0].category == "test_rule"
+
 
 class TestCiscoSkillParser:
     def test_parse_sarif(self):

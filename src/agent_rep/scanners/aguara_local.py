@@ -127,8 +127,13 @@ class AguaraLocalScanner(BaseScanner):
 
         findings: list[Finding] = []
 
-        # Aguara outputs {"results": [...]} or a list directly
-        results = data if isinstance(data, list) else data.get("results", [])
+        # Accept whatever top-level key Aguara's native output uses.
+        # We haven't verified the exact schema yet, so accept both "results"
+        # (common in tool output) and "findings" (if it matches our convention).
+        if isinstance(data, list):
+            results = data
+        else:
+            results = data.get("results") or data.get("findings") or []
 
         for item in results:
             severity_str = item.get("severity", "medium").lower()

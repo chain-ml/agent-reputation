@@ -196,38 +196,32 @@ async def store_result(conn: asyncpg.Connection, result: ScanResult) -> int:
 
 
 async def scan_batch(
-    skill_ids: list[str],
+    manifest: list[tuple[str, Path]],
     scanner: BaseScanner,
     pool: asyncpg.Pool,
     *,
     max_parallel: int = 20,
-    skill_path_resolver: callable | None = None,
 ) -> list[ScanResult]:
     """Run a scanner across a batch of skills with bounded parallelism.
 
     Args:
-        skill_ids: List of skill identifiers to scan.
+        manifest: List of (skill_id, skill_path) pairs. skill_id is the
+            registry-scoped identifier stored in the DB; skill_path is the
+            local filesystem path passed to the scanner.
         scanner: The scanner adapter instance.
         pool: Database connection pool. Each concurrent task acquires its own
             connection, since asyncpg connections are not safe for concurrent
             in-flight operations.
         max_parallel: Maximum concurrent scans.
-        skill_path_resolver: Callable(skill_id) -> Path. If None, skill_id is treated as a path.
     """
     semaphore = asyncio.Semaphore(max_parallel)
 
-    async def _scan_one(skill_id: str) -> ScanResult | None:
+    async def _scan_one(skill_id: str, skill_path: Path) -> ScanResult | None:
         async with pool.acquire() as conn:
             # Skip if recently scanned
             if not await needs_scan(conn, skill_id, scanner.scanner_name):
                 logger.info("Skipping %s (recently scanned by %s)", skill_id, scanner.scanner_name)
                 return None
-
-        skill_path = (
-            skill_path_resolver(skill_id)
-            if skill_path_resolver
-            else Path(skill_id)
-        )
 
         async with semaphore:
             try:
@@ -242,6 +236,6 @@ async def scan_batch(
                 logger.exception("Failed to scan %s with %s", skill_id, scanner.scanner_name)
                 return None
 
-    tasks = [_scan_one(sid) for sid in skill_ids]
+    tasks = [_scan_one(sid, path) for sid, path in manifest]
     completed = await asyncio.gather(*tasks)
     return [r for r in completed if r is not None]

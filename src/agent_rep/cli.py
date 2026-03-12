@@ -146,12 +146,6 @@ def scan(skill_path: str, scanner: str, skill_id: str | None) -> None:
         path = Path(skill_path).resolve()
         console.print(f"Scanning [cyan]{path}[/cyan] with [bold]{scanner}[/bold]...")
 
-        if not skill_id:
-            console.print(
-                "[yellow]Warning: --skill-id not set; results will use path as ID "
-                "and won't join to the skills table.[/yellow]"
-            )
-
         result = await scanner_instance.scan(path, skill_id=skill_id)
 
         # Display results
@@ -177,7 +171,14 @@ def scan(skill_path: str, scanner: str, skill_id: str | None) -> None:
         else:
             console.print("[green]No findings - skill appears clean.[/green]")
 
-        # Store in DB if available
+        # Store in DB only if skill_id is provided (FK requires a valid skills row)
+        if not skill_id:
+            console.print(
+                "[dim]DB store skipped: --skill-id not provided. "
+                "Use --skill-id to store results.[/dim]"
+            )
+            return
+
         try:
             pool = await get_pool()
             async with pool.acquire() as conn:
@@ -187,24 +188,36 @@ def scan(skill_path: str, scanner: str, skill_id: str | None) -> None:
                 console.print(f"[dim]Stored as scan_results.id={row_id}[/dim]")
             await pool.close()
         except Exception as e:
-            console.print(f"[dim]DB store skipped: {e}[/dim]")
+            console.print(f"[dim]DB store failed: {e}[/dim]")
 
     _run_async(_scan())
 
 
 @main.command("scan-batch")
-@click.argument("skills_file", type=click.Path(exists=True))
+@click.argument("manifest_file", type=click.Path(exists=True))
 @click.option("--scanner", "-s", required=True, help="Scanner name to use")
 @click.option("--parallel", "-p", default=20, help="Max parallel scans")
-def scan_batch(skills_file: str, scanner: str, parallel: int) -> None:
-    """Batch scan skills from a file of skill paths (one per line)."""
+def scan_batch(manifest_file: str, scanner: str, parallel: int) -> None:
+    """Batch scan from a manifest file (tab-separated: skill_id<TAB>path per line)."""
 
     async def _batch():
-        skill_ids = Path(skills_file).read_text().strip().splitlines()
-        skill_ids = [s.strip() for s in skill_ids if s.strip() and not s.startswith("#")]
+        manifest: list[tuple[str, Path]] = []
+        for line in Path(manifest_file).read_text().strip().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 2:
+                console.print(
+                    f"[red]Invalid manifest line (expected skill_id<TAB>path): "
+                    f"{line!r}[/red]"
+                )
+                raise click.Abort()
+            skill_id, skill_path = parts[0].strip(), parts[1].strip()
+            manifest.append((skill_id, Path(skill_path)))
 
         console.print(
-            f"Batch scanning {len(skill_ids)} skills with [bold]{scanner}[/bold] "
+            f"Batch scanning {len(manifest)} skills with [bold]{scanner}[/bold] "
             f"(max {parallel} parallel)..."
         )
 
@@ -214,7 +227,7 @@ def scan_batch(skills_file: str, scanner: str, parallel: int) -> None:
         from agent_rep.scanners.base import scan_batch as run_batch
 
         results = await run_batch(
-            skill_ids, scanner_instance, pool, max_parallel=parallel
+            manifest, scanner_instance, pool, max_parallel=parallel
         )
 
         await pool.close()
@@ -223,7 +236,7 @@ def scan_batch(skills_file: str, scanner: str, parallel: int) -> None:
         flagged = sum(1 for r in results if r.findings_count > 0)
         console.print(
             f"[bold]Done:[/bold] {len(results)} scanned, {flagged} flagged, "
-            f"{len(skill_ids) - len(results)} skipped"
+            f"{len(manifest) - len(results)} skipped"
         )
 
     _run_async(_batch())

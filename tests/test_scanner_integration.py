@@ -212,8 +212,13 @@ class TestScanBatchConcurrency:
         pool.acquire = mock_acquire
 
         scanner = FakeScanner()
+        manifest = [
+            ("clawhub:a@1", Path("/tmp/a")),
+            ("clawhub:b@1", Path("/tmp/b")),
+            ("clawhub:c@1", Path("/tmp/c")),
+        ]
         results = await scan_batch(
-            ["skill-a", "skill-b", "skill-c"],
+            manifest,
             scanner,
             pool,
             max_parallel=3,
@@ -222,6 +227,36 @@ class TestScanBatchConcurrency:
         assert len(results) == 3
         # Should have acquired at least 6 connections (2 per skill: needs_scan + store)
         assert len(connections_used) >= 6
+
+    @pytest.mark.asyncio
+    async def test_batch_keeps_skill_id_and_path_separate(self):
+        """Manifest entries have distinct skill_id and path; both are used correctly."""
+        scanned_pairs: list[tuple[str | None, str]] = []
+
+        class TrackingScanner(FakeScanner):
+            async def scan(self, skill_path, *, skill_id=None):
+                scanned_pairs.append((skill_id, str(skill_path)))
+                return await super().scan(skill_path, skill_id=skill_id)
+
+        @asynccontextmanager
+        async def mock_acquire():
+            conn = AsyncMock()
+            conn.fetchval.return_value = None
+            conn.fetchval.side_effect = [None, 1]
+            yield conn
+
+        pool = AsyncMock()
+        pool.acquire = mock_acquire
+
+        manifest = [
+            ("clawhub:my-tool@1.0", Path("/data/skills/my-tool")),
+        ]
+        results = await scan_batch(manifest, TrackingScanner(), pool, max_parallel=1)
+
+        assert len(results) == 1
+        assert results[0].skill_id == "clawhub:my-tool@1.0"
+        # The scanner received the path, not the skill_id as a path
+        assert scanned_pairs[0] == ("clawhub:my-tool@1.0", "/data/skills/my-tool")
 
     @pytest.mark.asyncio
     async def test_batch_passes_skill_id_to_scanner(self):
@@ -243,8 +278,12 @@ class TestScanBatchConcurrency:
         pool = AsyncMock()
         pool.acquire = mock_acquire
 
+        manifest = [
+            ("clawhub:a@1", Path("/tmp/a")),
+            ("clawhub:b@2", Path("/tmp/b")),
+        ]
         await scan_batch(
-            ["clawhub:a@1", "clawhub:b@2"],
+            manifest,
             TrackingScanner(),
             pool,
             max_parallel=2,
@@ -270,8 +309,12 @@ class TestScanBatchConcurrency:
         pool.acquire = mock_acquire
 
         scanner = FakeScanner()
+        manifest = [
+            ("clawhub:a@1", Path("/tmp/a")),
+            ("clawhub:b@1", Path("/tmp/b")),
+        ]
         results = await scan_batch(
-            ["skill-a", "skill-b"],
+            manifest,
             scanner,
             pool,
         )

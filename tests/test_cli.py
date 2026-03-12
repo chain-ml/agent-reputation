@@ -277,6 +277,7 @@ class TestHoldoutCommands:
         payload = json.loads(output.read_text())
         assert result.exit_code == 0
         assert payload["malicious_candidates"][0]["skill_id"] == "clawhub:bad@1.0.0"
+        assert payload["malicious_candidates"][0]["ground_truth_derived_from"] == []
         assert "rubric" in payload
 
     def test_holdout_apply(self, runner, mock_pool, tmp_path):
@@ -290,7 +291,8 @@ class TestHoldoutCommands:
                             "skill_id": "clawhub:bad@1.0.0",
                             "reviewed_label": "MALICIOUS",
                             "review_detail": "confirmed exfiltration",
-                            "ground_truth_derived_from": ["manual_trace"],
+                            "ground_truth_derived_from": [],
+                            "current_ground_truth_derived_from": ["clawsecure"],
                             "include_in_holdout": True,
                         }
                     ]
@@ -306,9 +308,32 @@ class TestHoldoutCommands:
 
         assert result.exit_code == 0
         assert "Applied 1 holdout review decision" in result.output
+        assert "skipped 0 unlabeled item" in result.output
         decisions = apply_mock.call_args.args[1]
         assert decisions[0].skill_id == "clawhub:bad@1.0.0"
-        assert decisions[0].derived_from == ["manual_trace"]
+        assert decisions[0].derived_from == []
+
+    def test_holdout_apply_rejects_invalid_label(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        review_file = tmp_path / "review-invalid.json"
+        review_file.write_text(
+            json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "skill_id": "clawhub:bad@1.0.0",
+                            "reviewed_label": "VERY_BAD",
+                        }
+                    ]
+                }
+            )
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro):
+            result = runner.invoke(main, ["holdout-apply", str(review_file)])
+
+        assert result.exit_code != 0
+        assert "Invalid reviewed_label" in result.output
 
     def test_holdout_review(self, runner, mock_pool, tmp_path):
         get_pool_coro, _ = mock_pool

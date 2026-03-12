@@ -642,6 +642,7 @@ def holdout_export(output: str, malicious_limit: int, safe_limit: int) -> None:
                     **candidate.__dict__,
                     "reviewed_label": candidate.current_ground_truth_label,
                     "review_detail": candidate.current_ground_truth_detail,
+                    "ground_truth_derived_from": [],
                     "include_in_holdout": False,
                 }
                 for candidate in candidates["malicious"]
@@ -651,6 +652,7 @@ def holdout_export(output: str, malicious_limit: int, safe_limit: int) -> None:
                     **candidate.__dict__,
                     "reviewed_label": None,
                     "review_detail": None,
+                    "ground_truth_derived_from": [],
                     "include_in_holdout": False,
                 }
                 for candidate in candidates["safe"]
@@ -752,12 +754,21 @@ def holdout_apply(review_file: str) -> None:
             items = payload.get("malicious_candidates", []) + payload.get("safe_candidates", [])
 
         decisions: list[HoldoutDecision] = []
+        skipped = 0
         for item in items:
             reviewed_label = item.get("reviewed_label")
             if not reviewed_label:
+                skipped += 1
                 continue
 
-            label = GroundTruthLabel(reviewed_label)
+            try:
+                label = GroundTruthLabel(reviewed_label)
+            except ValueError as exc:
+                raise click.ClickException(
+                    "Invalid reviewed_label "
+                    f"{reviewed_label!r} for {item.get('skill_id', '<unknown>')}. "
+                    "Expected one of: MALICIOUS, SAFE, SUSPICIOUS, UNKNOWN."
+                ) from exc
             include_in_holdout = item.get("include_in_holdout")
             if include_in_holdout is None:
                 include_in_holdout = label in {
@@ -770,9 +781,9 @@ def holdout_apply(review_file: str) -> None:
                     skill_id=item["skill_id"],
                     label=label,
                     detail=item.get("review_detail"),
-                    derived_from=item.get("ground_truth_derived_from")
-                    or item.get("current_ground_truth_derived_from")
-                    or [],
+                    # Manual-review labels should not inherit source-derived scanner
+                    # provenance from the exported candidate state.
+                    derived_from=item.get("ground_truth_derived_from") or [],
                     in_holdout_set=bool(include_in_holdout),
                 )
             )
@@ -785,7 +796,10 @@ def holdout_apply(review_file: str) -> None:
             count = await apply_holdout_decisions(conn, decisions)
         await pool.close()
 
-        console.print(f"[green]Applied {count} holdout review decision(s)[/green]")
+        console.print(
+            f"[green]Applied {count} holdout review decision(s)[/green] "
+            f"(skipped {skipped} unlabeled item(s))"
+        )
 
     _run_async(_holdout_apply())
 

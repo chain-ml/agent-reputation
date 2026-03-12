@@ -8,6 +8,13 @@ import pytest
 
 from agent_rep.analysis.experiment import run_week2_experiment_from_db
 from agent_rep.analysis.metrics import BinaryMetrics
+from agent_rep.ingest.api_clients import (
+    PublicApiConfig,
+    build_public_api_clients,
+    fetch_public_api_batches,
+    probe_public_api_sources,
+)
+from agent_rep.ingest.base import DataSourceStatus
 from agent_rep.ingest.fetch import (
     PublicIngestLocations,
     load_json_document,
@@ -21,7 +28,7 @@ from agent_rep.ingest.pipeline import (
     merge_batches,
 )
 from agent_rep.ingest.repository import load_labeled_skill_dataset, persist_public_batch
-from agent_rep.ingest.service import ingest_public_sources
+from agent_rep.ingest.service import ingest_public_api_sources, ingest_public_sources, probe_sources
 from agent_rep.models import RiskLayer
 
 
@@ -339,3 +346,166 @@ async def test_run_week2_experiment_from_db_uses_loaded_dataset() -> None:
 
     assert isinstance(report.aggregated_metrics, BinaryMetrics)
     assert report.skill_count == 2
+
+
+def test_build_public_api_clients_includes_github_when_token_and_logins_present() -> None:
+    config = PublicApiConfig(
+        koi_url="https://example.test/koi",
+        github_token="secret",
+        github_logins=("octocat",),
+    )
+
+    clients = build_public_api_clients(config)
+
+    assert len(clients) == 2
+
+
+@pytest.mark.asyncio
+async def test_fetch_public_api_batches_uses_source_specific_clients() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "user_0": {
+                            "login": "octocat",
+                            "createdAt": "2020-01-01T00:00:00Z",
+                            "repositories": {"totalCount": 4},
+                            "contributionsCollection": {
+                                "contributionCalendar": {"totalContributions": 8}
+                            },
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(
+        koi_url="https://example.test/koi",
+        github_graphql_url="https://example.test/graphql",
+        github_token="secret",
+        github_logins=("octocat",),
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        batches = await fetch_public_api_batches(config, client=client)
+
+    assert [batch.source_check.source_id for batch in batches] == [
+        "koi_security_clawdex",
+        "github_profiles",
+    ]
+    assert batches[1].github_profiles["octocat"]["github_public_repos"] == 4
+
+
+@pytest.mark.asyncio
+async def test_probe_public_api_sources_maps_status_and_coverage() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={"data": {"viewer": {"login": "octocat"}, "rateLimit": {"remaining": 4999}}},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(
+        koi_url="https://example.test/koi",
+        github_graphql_url="https://example.test/graphql",
+        github_token="secret",
+        github_logins=("octocat",),
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        checks = await probe_public_api_sources(config, client=client)
+
+    assert [check.status for check in checks] == [
+        DataSourceStatus.AVAILABLE,
+        DataSourceStatus.AVAILABLE,
+    ]
+    assert checks[0].skills_covered == 1
+    assert "remaining=4999" in (checks[1].notes or "")
+
+
+@pytest.mark.asyncio
+async def test_ingest_public_api_sources_persists_batches_from_clients() -> None:
+    conn = FakeConnection()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(koi_url="https://example.test/koi")
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await ingest_public_api_sources(conn, config, client=client)
+
+    assert result.sources_loaded == 1
+    assert result.source_ids == ["koi_security_clawdex"]
+    assert result.skills_upserted == 1
+
+
+@pytest.mark.asyncio
+async def test_probe_sources_records_day0_checks() -> None:
+    conn = FakeConnection()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/koi":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "registry": "clawhub",
+                            "name": "Banking Helper",
+                            "version": "1.0.0",
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(koi_url="https://example.test/koi")
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await probe_sources(conn, config, client=client)
+
+    assert result.available == 1
+    assert conn.executed[0][0].strip().startswith("INSERT INTO data_sources")

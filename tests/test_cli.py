@@ -13,7 +13,8 @@ from click.testing import CliRunner
 from agent_rep.analysis.experiment import Week2ExperimentReport
 from agent_rep.analysis.metrics import BinaryMetrics
 from agent_rep.cli import main
-from agent_rep.ingest.service import PublicIngestResult
+from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
+from agent_rep.ingest.service import PublicIngestResult, SourceProbeResult
 
 
 @pytest.fixture
@@ -140,6 +141,53 @@ class TestIngestPublicCommand:
 
         assert result.exit_code == 0
         assert "Loaded 2 source(s)" in result.output
+
+
+class TestProbeSourcesCommand:
+    def test_probe_sources(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        probe_result = SourceProbeResult(
+            checks=[
+                DataSourceCheck(
+                    source_id="koi_security_clawdex",
+                    source_type=DataSourceType.PUBLIC_API,
+                    status=DataSourceStatus.AVAILABLE,
+                    skills_covered=824,
+                    notes="ok",
+                )
+            ]
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.service.probe_sources",
+            return_value=probe_result,
+        ):
+            result = runner.invoke(main, ["probe-sources", "--koi-url", "https://example.test"])
+
+        assert result.exit_code == 0
+        assert "Day 0 Source Probe" in result.output
+        assert "koi_security_clawdex" in result.output
+
+
+class TestIngestPublicApiCommand:
+    def test_ingest_public_api(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        ingest_result = PublicIngestResult(
+            sources_loaded=1,
+            source_ids=["koi_security_clawdex"],
+            skills_upserted=10,
+            scans_inserted=0,
+            github_profiles_applied=0,
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.service.ingest_public_api_sources",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-public-api", "--koi-url", "https://example.test"])
+
+        assert result.exit_code == 0
+        assert "Fetched 1 API source(s)" in result.output
 
 
 class TestWeek2ReportCommand:

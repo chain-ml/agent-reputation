@@ -55,6 +55,23 @@ def _get_scanner(name: str):
     return cls()
 
 
+def _is_git_url(url: str) -> bool:
+    """Heuristic: return True if the URL looks like a cloneable git repo."""
+    if not url:
+        return False
+    # Accept github.com/gitlab.com/bitbucket.org repo URLs and .git suffixes
+    if url.endswith(".git"):
+        return True
+    for host in ("github.com/", "gitlab.com/", "bitbucket.org/"):
+        if host in url:
+            # Must have at least org/repo after the host
+            after = url.split(host, 1)[1]
+            parts = [p for p in after.strip("/").split("/") if p]
+            if len(parts) >= 2:
+                return True
+    return False
+
+
 def _split_logins(raw: tuple[str, ...]) -> tuple[str, ...]:
     if raw:
         return tuple(login for item in raw for login in item.split(",") if login.strip())
@@ -842,6 +859,228 @@ def holdout_status() -> None:
         )
 
     _run_async(_holdout_status())
+
+
+@main.command("scan-enrich")
+@click.option(
+    "--scanner", "-s", "scanners", multiple=True,
+    help="Scanner(s) to run. Omit for all.",
+)
+@click.option("--limit", "-n", type=int, help="Max skills to scan (global cap)")
+@click.option("--parallel", "-p", default=5, type=int, help="Max parallel fetches/scans")
+@click.option("--registry", default=None, help="Filter by registry")
+@click.option("--dry-run", is_flag=True, help="Show what would be scanned without scanning")
+@click.option(
+    "--cache-dir", type=click.Path(),
+    help="Cache directory for cloned sources",
+)
+def scan_enrich(
+    scanners: tuple[str, ...],
+    limit: int | None,
+    parallel: int,
+    registry: str | None,
+    dry_run: bool,
+    cache_dir: str | None,
+) -> None:
+    """End-to-end: query DB for skills, fetch source, run scanners, store results."""
+    from rich.progress import Progress
+
+    async def _scan_enrich():
+        from agent_rep.db import update_mcp_server_refs
+        from agent_rep.scanners.base import scan_batch as run_batch
+        from agent_rep.scanners.input_prep import prepare_for_scanner
+        from agent_rep.scanners.manifest import build_manifest
+        from agent_rep.scanners.skill_parser import parse_skill_md
+        from agent_rep.scanners.source_fetcher import (
+            DEFAULT_CACHE_DIR,
+            fetch_batch,
+        )
+
+        cache = Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
+
+        all_scanner_names = ["aguara", "cisco-skill", "cisco-mcp", "mcphound", "snyk"]
+        scanner_names = list(scanners) if scanners else all_scanner_names
+
+        # Validate scanner names
+        for name in scanner_names:
+            _get_scanner(name)  # raises on unknown
+
+        pool = await get_pool()
+
+        try:
+            # 1. Build per-scanner manifests and collect union for fetching
+            scanner_manifests: dict[str, list] = {}
+            all_entries: dict[str, object] = {}
+            for name in scanner_names:
+                entries = await build_manifest(
+                    pool, name, max_age_days=7, limit=None, registry=registry
+                )
+                scanner_manifests[name] = entries
+                for entry in entries:
+                    if entry.skill_id not in all_entries:
+                        all_entries[entry.skill_id] = entry
+
+            # Apply global limit to the union of skills
+            if limit is not None and len(all_entries) > limit:
+                kept_ids = set(list(all_entries.keys())[:limit])
+                all_entries = {k: v for k, v in all_entries.items() if k in kept_ids}
+                # Trim per-scanner manifests to only included skills
+                for name in scanner_manifests:
+                    scanner_manifests[name] = [
+                        e for e in scanner_manifests[name]
+                        if e.skill_id in kept_ids
+                    ]
+
+            if not all_entries:
+                console.print("[yellow]No skills need scanning.[/yellow]")
+                return
+
+            manifest_list = list(all_entries.values())
+            console.print(
+                f"Found [bold]{len(manifest_list)}[/bold] skill(s) needing scans "
+                f"across {len(scanner_names)} scanner(s)"
+            )
+
+            if dry_run:
+                table = Table(title="Dry Run — Skills to Scan")
+                table.add_column("Skill ID", style="cyan")
+                table.add_column("Source URL")
+                table.add_column("MCP Servers")
+                for entry in manifest_list[:50]:
+                    table.add_row(
+                        entry.skill_id,
+                        entry.source_url,
+                        ", ".join(entry.mcp_servers or []) or "—",
+                    )
+                if len(manifest_list) > 50:
+                    table.add_row("...", f"({len(manifest_list) - 50} more)", "")
+                console.print(table)
+                return
+
+            # 2. Fetch source code (only git-cloneable URLs)
+            skills_to_fetch = [
+                (e.skill_id, e.source_url)
+                for e in manifest_list
+                if _is_git_url(e.source_url)
+            ]
+            skipped_urls = len(manifest_list) - len(skills_to_fetch)
+            if skipped_urls:
+                console.print(
+                    f"[yellow]Skipping {skipped_urls} skill(s) with "
+                    f"non-git source URLs[/yellow]"
+                )
+            console.print(f"Fetching {len(skills_to_fetch)} source repos...")
+
+            fetched = await fetch_batch(
+                skills_to_fetch, cache_dir=cache, max_parallel=parallel
+            )
+            console.print(
+                f"Fetched [green]{len(fetched)}[/green] / {len(skills_to_fetch)} repos"
+            )
+
+            if not fetched:
+                console.print("[red]No sources fetched successfully.[/red]")
+                return
+
+            # Build lookup by skill_id
+            fetched_map = {f.skill_id: f for f in fetched}
+
+            # 3. Parse SKILL.md and update mcp_server_refs
+            for f in fetched:
+                meta = parse_skill_md(f.local_path)
+                if meta and meta.mcp_servers:
+                    async with pool.acquire() as conn:
+                        await update_mcp_server_refs(conn, f.skill_id, meta.mcp_servers)
+                    # Update manifest entry
+                    if f.skill_id in all_entries:
+                        all_entries[f.skill_id].mcp_servers = meta.mcp_servers
+
+            # 4. Run each scanner on its own manifest (not the union)
+            total_scanned = 0
+            total_findings = 0
+            total_failed = 0
+
+            for scanner_name in scanner_names:
+                scanner_instance = _get_scanner(scanner_name)
+                per_scanner_entries = scanner_manifests.get(scanner_name, [])
+
+                # Build scanner-specific manifest from only this scanner's entries
+                scanner_manifest: list[tuple[str, Path]] = []
+                staging_dirs: list[Path] = []
+
+                for entry in per_scanner_entries:
+                    if entry.skill_id not in fetched_map:
+                        continue
+                    f = fetched_map[entry.skill_id]
+
+                    input_path = await prepare_for_scanner(
+                        scanner_name,
+                        f.local_path,
+                        entry.skill_id,
+                        mcp_servers=entry.mcp_servers,
+                    )
+                    scanner_manifest.append((entry.skill_id, input_path))
+                    if input_path != f.local_path:
+                        staging_dirs.append(input_path)
+
+                if not scanner_manifest:
+                    continue
+
+                console.print(
+                    f"\nRunning [bold]{scanner_name}[/bold] on "
+                    f"{len(scanner_manifest)} skill(s)..."
+                )
+
+                with Progress(console=console) as progress:
+                    task = progress.add_task(
+                        f"[cyan]{scanner_name}[/cyan]", total=len(scanner_manifest)
+                    )
+
+                    def _on_progress(
+                        skill_id: str, status: str, done: int, total: int,
+                        _task=task, _progress=progress,
+                    ) -> None:
+                        _progress.update(_task, completed=done)
+
+                    results = await run_batch(
+                        scanner_manifest,
+                        scanner_instance,
+                        pool,
+                        max_parallel=parallel,
+                        on_progress=_on_progress,
+                    )
+
+                flagged = sum(1 for r in results if r.findings_count > 0)
+                findings = sum(r.findings_count for r in results)
+                failed = len(scanner_manifest) - len(results)
+
+                total_scanned += len(results)
+                total_findings += findings
+                total_failed += failed
+
+                console.print(
+                    f"  {scanner_name}: {len(results)} scanned, "
+                    f"{flagged} flagged ({findings} findings), "
+                    f"{failed} failed"
+                )
+
+                # Clean up staging dirs
+                import shutil
+
+                for d in staging_dirs:
+                    shutil.rmtree(d, ignore_errors=True)
+
+            # 5. Summary
+            console.print()
+            console.print(
+                f"[bold]Summary:[/bold] {total_scanned} scans completed, "
+                f"{total_findings} findings, {total_failed} failures"
+            )
+
+        finally:
+            await pool.close()
+
+    _run_async(_scan_enrich())
 
 
 @main.command()

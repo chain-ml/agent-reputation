@@ -296,6 +296,100 @@ def sources() -> None:
     _run_async(_sources())
 
 
+@main.command("ingest-public")
+@click.option("--koi", type=str, help="Koi clawdex JSON file or URL")
+@click.option("--clawhub", type=str, help="ClawHub metadata JSON file or URL")
+@click.option("--skills-sh-snyk", type=str, help="skills.sh Snyk JSON file or URL")
+@click.option("--skills-sh-socket", type=str, help="skills.sh Socket JSON file or URL")
+@click.option("--skills-sh-gen", type=str, help="skills.sh Gen JSON file or URL")
+@click.option("--clawsecure", type=str, help="ClawSecure JSON file or URL")
+@click.option("--aguara", type=str, help="Aguara Watch JSON file or URL")
+@click.option(
+    "--github-profiles",
+    type=str,
+    help="GitHub profile payload JSON file or URL",
+)
+def ingest_public(
+    koi: str | None,
+    clawhub: str | None,
+    skills_sh_snyk: str | None,
+    skills_sh_socket: str | None,
+    skills_sh_gen: str | None,
+    clawsecure: str | None,
+    aguara: str | None,
+    github_profiles: str | None,
+) -> None:
+    """Ingest public-source JSON payloads into Postgres."""
+
+    async def _ingest_public():
+        from agent_rep.ingest.fetch import PublicIngestLocations
+        from agent_rep.ingest.service import ingest_public_sources
+
+        locations = PublicIngestLocations(
+            koi=koi,
+            clawhub=clawhub,
+            skills_sh_snyk=skills_sh_snyk,
+            skills_sh_socket=skills_sh_socket,
+            skills_sh_gen=skills_sh_gen,
+            clawsecure=clawsecure,
+            aguara=aguara,
+            github_profiles=github_profiles,
+        )
+        if not locations.configured():
+            raise click.ClickException("Provide at least one source option to ingest")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_public_sources(conn, locations)
+        await pool.close()
+
+        console.print(
+            f"[green]Loaded {result.sources_loaded} source(s)[/green]: "
+            f"{', '.join(result.source_ids)}"
+        )
+        console.print(
+            "Rows written: "
+            f"{result.skills_upserted} skills, "
+            f"{result.scans_inserted} scans, "
+            f"{result.github_profiles_applied} GitHub profile updates"
+        )
+
+    _run_async(_ingest_public())
+
+
+@main.command("week2-report")
+@click.option(
+    "--holdout-only/--all-labeled",
+    default=False,
+    help="Use only holdout-labeled skills instead of all MALICIOUS/SAFE rows",
+)
+@click.option("--output", type=click.Path(), help="Optional file to write the report to")
+def week2_report(holdout_only: bool, output: str | None) -> None:
+    """Run the DB-backed Week 2 report."""
+
+    async def _week2_report():
+        from agent_rep.analysis.experiment import (
+            render_week2_report,
+            run_week2_experiment_from_db,
+        )
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            report = await run_week2_experiment_from_db(
+                conn,
+                holdout_only=holdout_only,
+            )
+        await pool.close()
+
+        rendered = render_week2_report(report)
+        if output:
+            Path(output).write_text(f"{rendered}\n")
+            console.print(f"[green]Wrote Week 2 report to {output}[/green]")
+        console.print(rendered)
+
+    _run_async(_week2_report())
+
+
 @main.command()
 @click.argument("output_path", type=click.Path())
 @click.option("--format", "fmt", type=click.Choice(["csv", "json"]), default="csv")

@@ -1,0 +1,98 @@
+# Docker Compose for Agent Reputation scanner images
+# Each scanner runs in an isolated network by default.
+
+services:
+  aguara:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.aguara
+    image: agent-rep/aguara:latest
+    read_only: true
+    cap_drop: [ALL]
+    networks: [isolated]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+          pids: 256
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+
+  cisco-skill-scanner:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cisco-skill
+    image: agent-rep/cisco-skill-scanner:latest
+    read_only: true
+    cap_drop: [ALL]
+    networks: [isolated]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+          pids: 256
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+
+  cisco-mcp-scanner:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cisco-mcp
+    image: agent-rep/cisco-mcp-scanner:latest
+    read_only: true
+    cap_drop: [ALL]
+    networks: [isolated]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+          pids: 256
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+
+  mcphound:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mcphound
+    image: agent-rep/mcphound:latest
+    read_only: true
+    cap_drop: [ALL]
+    networks: [isolated]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+          pids: 256
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+
+  snyk:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.snyk
+    image: agent-rep/snyk:latest
+    read_only: true
+    cap_drop: [ALL]
+    networks: [snyk-only]
+    environment:
+      - SNYK_TOKEN
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+          pids: 256
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+
+networks:
+  isolated:
+    driver: bridge
+    internal: true  # No external access
+  snyk-only:
+    driver: bridge
+    # In production, use iptables rules to whitelist only api.snyk.io

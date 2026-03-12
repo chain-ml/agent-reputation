@@ -1,9 +1,56 @@
-"""CLI entry point: agent-rep check <skill-name>
+"""CLI entry point: agent-rep
+
+Commands:
+  check <skill-name>     — query scan results + risk level
+  scan <skill-path>      — run a scanner on a local skill
+  scan-batch <file>      — batch scan from file of skill paths
+  sources                — show data source availability
+  export <output-path>   — export dataset as CSV/JSON
+  stats                  — summary statistics for blog post
 
 Ownership: Claude Code (ccode-spike branch)
 """
 
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
 import click
+from rich.console import Console
+from rich.table import Table
+
+from agent_rep.db import get_pool
+
+console = Console()
+
+
+def _run_async(coro):
+    """Run an async function from sync Click commands."""
+    return asyncio.get_event_loop().run_until_complete(coro)
+
+
+def _get_scanner(name: str):
+    """Look up a scanner adapter by name."""
+    from agent_rep.scanners.aguara_local import AguaraLocalScanner
+    from agent_rep.scanners.cisco_mcp import CiscoMcpScanner
+    from agent_rep.scanners.cisco_skill import CiscoSkillScanner
+    from agent_rep.scanners.mcphound import McpHoundScanner
+    from agent_rep.scanners.snyk_agent import SnykAgentScanner
+
+    scanners = {
+        "aguara": AguaraLocalScanner,
+        "cisco-skill": CiscoSkillScanner,
+        "cisco-mcp": CiscoMcpScanner,
+        "mcphound": McpHoundScanner,
+        "snyk": SnykAgentScanner,
+    }
+    cls = scanners.get(name)
+    if cls is None:
+        raise click.BadParameter(
+            f"Unknown scanner: {name}. Available: {', '.join(scanners)}"
+        )
+    return cls()
 
 
 @click.group()
@@ -14,9 +61,269 @@ def main() -> None:
 @main.command()
 @click.argument("skill_name")
 def check(skill_name: str) -> None:
-    """Check reputation/safety of a skill."""
-    click.echo(f"Checking reputation for: {skill_name}")
-    click.echo("(not yet implemented)")
+    """Check reputation/safety of a skill by querying Postgres."""
+
+    async def _check():
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            # Fetch scan results
+            rows = await conn.fetch(
+                """
+                SELECT scanner_name, risk_layer, risk_level, findings_count,
+                       scan_timestamp, findings
+                FROM scan_results
+                WHERE skill_id = $1
+                ORDER BY scan_timestamp DESC
+                """,
+                skill_name,
+            )
+
+            if not rows:
+                console.print(f"[yellow]No scan results found for {skill_name}[/yellow]")
+                # Check if skill exists
+                skill = await conn.fetchrow(
+                    "SELECT id, ground_truth_label FROM skills WHERE id = $1",
+                    skill_name,
+                )
+                if skill and skill["ground_truth_label"]:
+                    console.print(
+                        f"Ground truth: [bold]{skill['ground_truth_label']}[/bold]"
+                    )
+                return
+
+            # Scan results table
+            table = Table(title=f"Scan Results: {skill_name}")
+            table.add_column("Scanner", style="cyan")
+            table.add_column("Layer")
+            table.add_column("Risk Level")
+            table.add_column("Findings", justify="right")
+            table.add_column("Scanned")
+
+            for row in rows:
+                level = row["risk_level"] or "CLEAN"
+                level_style = {
+                    "CRITICAL": "bold red",
+                    "HIGH": "red",
+                    "MEDIUM": "yellow",
+                    "LOW": "green",
+                    "CLEAN": "dim green",
+                }.get(level, "")
+
+                table.add_row(
+                    row["scanner_name"],
+                    row["risk_layer"],
+                    f"[{level_style}]{level}[/{level_style}]",
+                    str(row["findings_count"]),
+                    row["scan_timestamp"].strftime("%Y-%m-%d %H:%M"),
+                )
+            console.print(table)
+
+            # Evidence chain
+            from agent_rep.report.evidence_chains import build_evidence_chain
+
+            chain = await build_evidence_chain(conn, skill_name)
+            if chain:
+                console.print()
+                console.print(chain.render())
+
+        await pool.close()
+
+    _run_async(_check())
+
+
+@main.command()
+@click.argument("skill_path", type=click.Path(exists=True))
+@click.option("--scanner", "-s", required=True, help="Scanner name to use")
+def scan(skill_path: str, scanner: str) -> None:
+    """Run a specific scanner on a local skill directory."""
+
+    async def _scan():
+        scanner_instance = _get_scanner(scanner)
+        path = Path(skill_path).resolve()
+        console.print(f"Scanning [cyan]{path}[/cyan] with [bold]{scanner}[/bold]...")
+
+        result = await scanner_instance.scan(path)
+
+        # Display results
+        if result.findings:
+            table = Table(title=f"Findings ({result.findings_count})")
+            table.add_column("Category", style="cyan")
+            table.add_column("Severity")
+            table.add_column("Description")
+
+            for finding in result.findings:
+                sev_style = {
+                    "CRITICAL": "bold red",
+                    "HIGH": "red",
+                    "MEDIUM": "yellow",
+                    "LOW": "green",
+                }.get(finding.severity.value, "")
+                table.add_row(
+                    finding.category,
+                    f"[{sev_style}]{finding.severity.value}[/{sev_style}]",
+                    finding.description,
+                )
+            console.print(table)
+        else:
+            console.print("[green]No findings - skill appears clean.[/green]")
+
+        # Store in DB if available
+        try:
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                from agent_rep.scanners.base import store_result
+
+                row_id = await store_result(conn, result)
+                console.print(f"[dim]Stored as scan_results.id={row_id}[/dim]")
+            await pool.close()
+        except Exception as e:
+            console.print(f"[dim]DB store skipped: {e}[/dim]")
+
+    _run_async(_scan())
+
+
+@main.command("scan-batch")
+@click.argument("skills_file", type=click.Path(exists=True))
+@click.option("--scanner", "-s", required=True, help="Scanner name to use")
+@click.option("--parallel", "-p", default=20, help="Max parallel scans")
+def scan_batch(skills_file: str, scanner: str, parallel: int) -> None:
+    """Batch scan skills from a file of skill paths (one per line)."""
+
+    async def _batch():
+        skill_ids = Path(skills_file).read_text().strip().splitlines()
+        skill_ids = [s.strip() for s in skill_ids if s.strip() and not s.startswith("#")]
+
+        console.print(
+            f"Batch scanning {len(skill_ids)} skills with [bold]{scanner}[/bold] "
+            f"(max {parallel} parallel)..."
+        )
+
+        scanner_instance = _get_scanner(scanner)
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            from agent_rep.scanners.base import scan_batch as run_batch
+
+            results = await run_batch(
+                skill_ids, scanner_instance, conn, max_parallel=parallel
+            )
+
+        await pool.close()
+
+        # Summary
+        flagged = sum(1 for r in results if r.findings_count > 0)
+        console.print(
+            f"[bold]Done:[/bold] {len(results)} scanned, {flagged} flagged, "
+            f"{len(skill_ids) - len(results)} skipped"
+        )
+
+    _run_async(_batch())
+
+
+@main.command()
+def sources() -> None:
+    """Show data source availability table."""
+
+    async def _sources():
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM data_sources ORDER BY source_type, id"
+            )
+
+        await pool.close()
+
+        if not rows:
+            console.print("[yellow]No data sources recorded yet.[/yellow]")
+            return
+
+        table = Table(title="Data Sources")
+        table.add_column("ID", style="cyan")
+        table.add_column("Type")
+        table.add_column("Status")
+        table.add_column("Skills Covered", justify="right")
+        table.add_column("Last Checked")
+        table.add_column("Notes")
+
+        status_styles = {
+            "available": "green",
+            "unavailable": "red",
+            "rate_limited": "yellow",
+            "auth_required": "yellow",
+            "untested": "dim",
+        }
+
+        for row in rows:
+            status = row["status"]
+            style = status_styles.get(status, "")
+            checked = (
+                row["last_checked"].strftime("%Y-%m-%d %H:%M")
+                if row["last_checked"]
+                else "never"
+            )
+            table.add_row(
+                row["id"],
+                row["source_type"],
+                f"[{style}]{status}[/{style}]",
+                str(row["skills_covered"]),
+                checked,
+                row["notes"] or "",
+            )
+        console.print(table)
+
+    _run_async(_sources())
+
+
+@main.command()
+@click.argument("output_path", type=click.Path())
+@click.option("--format", "fmt", type=click.Choice(["csv", "json"]), default="csv")
+@click.option("--registry", help="Filter by registry")
+@click.option("--risk-level", help="Filter by risk level")
+@click.option("--ground-truth", help="Filter by ground truth label")
+def export(
+    output_path: str,
+    fmt: str,
+    registry: str | None,
+    risk_level: str | None,
+    ground_truth: str | None,
+) -> None:
+    """Export dataset as CSV or JSON."""
+
+    async def _export():
+        from agent_rep.report.dataset_export import export_dataset
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            count = await export_dataset(
+                conn,
+                Path(output_path),
+                fmt=fmt,
+                registry=registry,
+                risk_level=risk_level,
+                ground_truth=ground_truth,
+            )
+        await pool.close()
+        console.print(f"[green]Exported {count} rows to {output_path}[/green]")
+
+    _run_async(_export())
+
+
+@main.command()
+def stats() -> None:
+    """Show summary statistics for blog post."""
+
+    async def _stats():
+        from agent_rep.report.blog_stats import compute_stats, format_stats_markdown
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            dataset_stats = await compute_stats(conn)
+        await pool.close()
+
+        md = format_stats_markdown(dataset_stats)
+        console.print(md)
+
+    _run_async(_stats())
 
 
 if __name__ == "__main__":

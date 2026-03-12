@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+
+RUN pip install --no-cache-dir cisco-ai-skill-scanner
+
+# Non-root user
+RUN useradd -m -u 1000 scanner
+USER scanner
+
+ENTRYPOINT ["cisco-ai-skill-scanner"]

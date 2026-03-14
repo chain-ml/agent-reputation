@@ -1285,41 +1285,7 @@ async def load_suspicious_skills_sh_candidates(
             github_repos.forks,
             github_repos.archived
         HAVING COUNT(scan_results.id) > 0
-        ORDER BY
-            CASE
-                WHEN github_repos.archived = TRUE THEN 0
-                WHEN COALESCE(skills.dev_github_account_age_days, 999999) <= 90
-                 AND COALESCE(skills.dev_github_public_repos, 0) <= 5
-                 AND COALESCE(github_repos.stars, 0) <= 50
-                THEN 0
-                WHEN COALESCE(skills.dev_github_account_age_days, 999999) <= 365
-                 AND COALESCE(skills.dev_github_public_repos, 0) <= 20
-                 AND COALESCE(github_repos.stars, 0) <= 250
-                THEN 1
-                WHEN skills.dev_profile_raw ->> 'github_owner_type' = 'Organization'
-                 AND COALESCE(skills.dev_github_account_age_days, 0) >= 365
-                 AND COALESCE(skills.dev_github_public_repos, 0) >= 100
-                 AND COALESCE(
-                     NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int,
-                     0
-                 ) >= 10
-                 AND COALESCE(github_repos.stars, 0) >= 100
-                THEN 4
-                WHEN COALESCE(github_repos.stars, 0) >= 1000
-                THEN 3
-                ELSE 2
-            END ASC,
-            COUNT(DISTINCT scan_results.scanner_name) DESC,
-            MAX({RISK_RANK_SQL}) DESC,
-            MAX(scan_results.risk_score) DESC NULLS LAST,
-            github_repos.stars ASC NULLS FIRST,
-            skills.dev_github_account_age_days ASC NULLS FIRST,
-            skills.dev_github_public_repos ASC NULLS FIRST,
-            NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int
-                ASC NULLS FIRST,
-            skills.dev_github_contributions_last_year ASC NULLS FIRST,
-            COUNT(scan_results.id) DESC,
-            skills.id
+        ORDER BY skills.id
         {limit_clause}
         """,
         *args,

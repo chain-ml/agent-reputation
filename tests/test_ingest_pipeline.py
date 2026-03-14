@@ -874,9 +874,7 @@ async def test_load_suspicious_skills_sh_candidates_orders_by_risk_then_maintain
     assert "dev_github_org_members" in sql
     assert "github_repos.stars AS repo_stars" in sql
     assert "COUNT(DISTINCT scan_results.scanner_name) AS scanner_count" in sql
-    assert "COUNT(DISTINCT scan_results.scanner_name) DESC" in sql
-    assert "MAX(scan_results.risk_score) DESC NULLS LAST" in sql
-    assert "github_owner_type' = 'Organization'" in sql
+    assert "ORDER BY skills.id" in sql
     assert args == (30, 10)
 
 

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 from agent_rep.ingest.aguara import parse_aguara_result
+from agent_rep.ingest.api_clients import _env_int
 from agent_rep.ingest.base import (
     DataSourceCheck,
     DataSourceStatus,
@@ -259,3 +262,10 @@ def test_build_scan_result_derives_counts() -> None:
         risk_layer=RiskLayer.L3_ORCHESTRATION,
     )
     assert scan.findings_count == 0
+
+
+def test_env_int_reports_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLAWHUB_MAX_PAGES", "abc")
+
+    with pytest.raises(ValueError, match="CLAWHUB_MAX_PAGES"):
+        _env_int("CLAWHUB_MAX_PAGES")

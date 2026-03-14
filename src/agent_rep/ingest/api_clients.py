@@ -40,7 +40,10 @@ def _env_int(name: str) -> int | None:
     raw = os.environ.get(name)
     if raw is None or raw == "":
         return None
-    return int(raw)
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
 
 
 class SourceClient(Protocol):
@@ -580,6 +583,7 @@ class ClawHubClient:
                 self.detail_max_skills,
             )
         semaphore = asyncio.Semaphore(self.detail_concurrency)
+        budget_lock = asyncio.Lock()
         uncached_detail_budget = self.detail_max_skills
 
         async def _fetch_with_limit(index: int, item: dict[str, Any]) -> dict[str, Any]:
@@ -587,13 +591,19 @@ class ClawHubClient:
             cached = self._apply_cached_detail(item)
             if cached is not None:
                 enriched = cached
-            elif uncached_detail_budget is not None and uncached_detail_budget <= 0:
-                enriched = item
             else:
+                should_fetch = True
                 if uncached_detail_budget is not None:
-                    uncached_detail_budget -= 1
-                async with semaphore:
-                    enriched = await self._fetch_detail(client, item)
+                    async with budget_lock:
+                        if uncached_detail_budget <= 0:
+                            should_fetch = False
+                        else:
+                            uncached_detail_budget -= 1
+                if not should_fetch:
+                    enriched = item
+                else:
+                    async with semaphore:
+                        enriched = await self._fetch_detail(client, item)
             if (index + 1) % 25 == 0 or index + 1 == len(items):
                 logger.info(
                     "ClawHub detail enrichment: %s/%s skills completed",

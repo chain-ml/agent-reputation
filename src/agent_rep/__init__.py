@@ -14,6 +14,3 @@ def load_environment(dotenv_path: str | Path | None = None) -> bool:
     if dotenv_path is None:
         dotenv_path = Path.cwd() / ".env"
     return load_dotenv(dotenv_path=dotenv_path, override=False)
-
-
-load_environment()

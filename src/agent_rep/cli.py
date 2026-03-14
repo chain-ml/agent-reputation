@@ -23,9 +23,12 @@ import click
 from rich.console import Console
 from rich.table import Table
 
+from agent_rep import load_environment
 from agent_rep.db import get_pool
 
 console = Console()
+
+load_environment()
 
 
 def _display_value(value: int | str | None, *, unknown: str = "?") -> str:
@@ -53,7 +56,7 @@ def _configure_logging() -> None:
 
 def _run_async(coro):
     """Run an async function from sync Click commands."""
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def _get_scanner(name: str):
@@ -423,7 +426,7 @@ def sources() -> None:
 @click.option(
     "--clawhub-detail-freshness-hours",
     type=int,
-    help="Deprecated: owner reuse now comes from the persistent ClawHub owner cache",
+    help="Legacy compatibility option for older ClawHub detail caching flows",
 )
 @click.option(
     "--clawhub-detail-max-skills",
@@ -598,7 +601,7 @@ def ingest_public(
 @click.option(
     "--clawhub-detail-freshness-hours",
     type=int,
-    help="Deprecated: owner reuse now comes from the persistent ClawHub owner cache",
+    help="Legacy compatibility option for older ClawHub detail caching flows",
 )
 @click.option(
     "--clawhub-detail-max-skills",

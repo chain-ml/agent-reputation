@@ -15,8 +15,21 @@ from agent_rep.analysis.experiment import Week2ExperimentReport
 from agent_rep.analysis.metrics import BinaryMetrics
 from agent_rep.cli import main
 from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
-from agent_rep.ingest.repository import HoldoutCandidate, HoldoutReviewPackage, HoldoutStatus
-from agent_rep.ingest.service import PublicIngestResult, SourceProbeResult
+from agent_rep.ingest.repository import (
+    HoldoutCandidate,
+    HoldoutReviewPackage,
+    HoldoutStatus,
+    SkillsShSignalReport,
+    SkillsShSignalReportRow,
+    SuspiciousClawHubCandidate,
+    SuspiciousSkillsShCandidate,
+)
+from agent_rep.ingest.service import (
+    ClawHubOwnerEnhancementResult,
+    GitHubRepoIngestResult,
+    PublicIngestResult,
+    SourceProbeResult,
+)
 
 
 @pytest.fixture
@@ -192,6 +205,73 @@ class TestIngestPublicApiCommand:
 
         assert result.exit_code == 0
         assert "Fetched 1 API source(s)" in result.output
+
+    def test_ingest_github_profiles(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        ingest_result = PublicIngestResult(
+            sources_loaded=1,
+            source_ids=["github_profiles"],
+            skills_upserted=0,
+            scans_inserted=0,
+            github_profiles_applied=8,
+            failed_source_ids=[],
+        )
+
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "secret"}, clear=False), patch(
+            "agent_rep.cli.get_pool",
+            side_effect=get_pool_coro,
+        ), patch(
+            "agent_rep.ingest.service.ingest_github_profiles_for_skills",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-github-profiles", "--registry", "clawhub"])
+
+        assert result.exit_code == 0
+        assert "Fetched 1 GitHub source" in result.output
+        assert "8 GitHub profile updates" in result.output
+
+    def test_ingest_github_repos(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        ingest_result = GitHubRepoIngestResult(
+            repos_requested=12,
+            repos_updated=10,
+        )
+
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "secret"}, clear=False), patch(
+            "agent_rep.cli.get_pool",
+            side_effect=get_pool_coro,
+        ), patch(
+            "agent_rep.ingest.service.ingest_github_repositories_for_skills",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-github-repos", "--registry", "skills_sh"])
+
+        assert result.exit_code == 0
+        assert "10/12 repositories updated" in result.output
+
+    def test_enhance_clawhub_owners(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        result_obj = ClawHubOwnerEnhancementResult(
+            candidates_selected=25,
+            owners_cached=18,
+            owners_applied=18,
+        )
+
+        with patch.dict(
+            "os.environ",
+            {"CLAWHUB_URL": "https://clawhub.ai/api/v1/skills"},
+            clear=False,
+        ), patch(
+            "agent_rep.cli.get_pool",
+            side_effect=get_pool_coro,
+        ), patch(
+            "agent_rep.ingest.service.enhance_clawhub_owners",
+            return_value=result_obj,
+        ):
+            result = runner.invoke(main, ["enhance-clawhub-owners", "--top-n", "25"])
+
+        assert result.exit_code == 0
+        assert "18/25 cached" in result.output
 
 
 class TestWeek2ReportCommand:
@@ -401,6 +481,175 @@ class TestHoldoutCommands:
         assert "Holdout Status" in result.output
         assert "Included: 10/30" in result.output
         assert "Reviewed but excluded as suspicious: 2" in result.output
+
+    def test_sus_clawhub(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        output = tmp_path / "sus-clawhub.json"
+        candidates = [
+            SuspiciousClawHubCandidate(
+                skill_id="clawhub:bad@1.0.0",
+                source_url="https://clawhub.ai/skills/bad",
+                developer_github="newdev",
+                dev_github_account_age_days=3,
+                dev_github_public_repos=1,
+                dev_github_contributions_last_year=2,
+                installs_current=120,
+                installs_all_time=140,
+                downloads=5000,
+                popularity_stars=55,
+                scan_count=2,
+                scanners=["skills_sh_snyk"],
+                max_risk_level="HIGH",
+                max_risk_score=0.9,
+            )
+        ]
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_suspicious_clawhub_candidates",
+            return_value=candidates,
+        ):
+            result = runner.invoke(
+                main,
+                [
+                    "sus-clawhub",
+                    "--max-account-age-days",
+                    "30",
+                    "--known-github-only",
+                    "--output",
+                    str(output),
+                ],
+            )
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert payload[0]["skill_id"] == "clawhub:bad@1.0.0"
+        assert "Suspicious ClawHub Candidates" in result.output
+
+    def test_sus_clawhub_displays_zero_repos(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        candidates = [
+            SuspiciousClawHubCandidate(
+                skill_id="clawhub:zero@1.0.0",
+                source_url="https://clawhub.ai/skills/zero",
+                developer_github="zerodev",
+                dev_github_account_age_days=44,
+                dev_github_public_repos=0,
+                dev_github_contributions_last_year=1,
+                installs_current=12,
+                installs_all_time=15,
+                downloads=123,
+                popularity_stars=2,
+                scan_count=0,
+                scanners=[],
+                max_risk_level=None,
+                max_risk_score=None,
+            )
+        ]
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_suspicious_clawhub_candidates",
+            return_value=candidates,
+        ):
+            result = runner.invoke(main, ["sus-clawhub", "--known-github-only"])
+
+        assert result.exit_code == 0
+        assert " 0 " in result.output or "│     0 │" in result.output
+
+    def test_sus_skills_sh(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        output = tmp_path / "sus-skills-sh.json"
+        candidates = [
+            SuspiciousSkillsShCandidate(
+                skill_id="skills_sh:vercel-labs/skills/find-skills",
+                source_url="https://github.com/vercel-labs/skills",
+                developer_github="newdev",
+                github_owner_type="User",
+                dev_github_account_age_days=7,
+                dev_github_public_repos=2,
+                dev_github_contributions_last_year=3,
+                dev_github_org_members=None,
+                repo_stars=123,
+                repo_forks=4,
+                repo_archived=False,
+                scan_count=3,
+                scanner_count=3,
+                scanners=["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                max_risk_level="CRITICAL",
+                max_risk_score=0.98,
+            )
+        ]
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_suspicious_skills_sh_candidates",
+            return_value=candidates,
+        ):
+            result = runner.invoke(
+                main,
+                [
+                    "sus-skills-sh",
+                    "--max-account-age-days",
+                    "30",
+                    "--output",
+                    str(output),
+                ],
+            )
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert payload[0]["skill_id"] == "skills_sh:vercel-labs/skills/find-skills"
+        assert payload[0]["scanner_count"] == 3
+        assert "Suspicious skills.sh Candidates" in result.output
+
+    def test_skills_sh_signal_report(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        output = tmp_path / "skills-sh-signal-report.json"
+        report = SkillsShSignalReport(
+            top_n=25,
+            total_candidates=120,
+            combined_only_count=16,
+            combined_only_share=0.64,
+            rows=[
+                SkillsShSignalReportRow(
+                    skill_id="skills_sh:org/repo/skill-a",
+                    developer_github="org",
+                    github_owner_type="Organization",
+                    dev_github_account_age_days=30,
+                    dev_github_public_repos=4,
+                    dev_github_org_members=2,
+                    repo_stars=12,
+                    scanner_count=3,
+                    scan_count=3,
+                    scanners=["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                    max_risk_level="CRITICAL",
+                    max_risk_score=0.99,
+                    combined_rank=1,
+                    scanner_only_rank=40,
+                    provenance_only_rank=35,
+                    requires_combined_signals=True,
+                )
+            ],
+        )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.build_skills_sh_signal_report",
+            return_value=report,
+        ):
+            result = runner.invoke(
+                main,
+                [
+                    "skills-sh-signal-report",
+                    "--top-n",
+                    "25",
+                    "--output",
+                    str(output),
+                ],
+            )
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert payload["combined_only_count"] == 16
+        assert payload["rows"][0]["requires_combined_signals"] is True
+        assert "64%" in result.output
 
 
 class TestStatsCommand:

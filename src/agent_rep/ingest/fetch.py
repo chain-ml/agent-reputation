@@ -17,6 +17,7 @@ from agent_rep.ingest.pipeline import (
     build_clawsecure_batch,
     build_github_profile_batch,
     build_koi_batch,
+    build_skills_sh_audits_batch,
     build_skills_sh_batch,
 )
 from agent_rep.models import RiskLayer
@@ -30,6 +31,7 @@ class PublicIngestLocations:
 
     koi: str | None = None
     clawhub: str | None = None
+    skills_sh_audits: str | None = None
     skills_sh_snyk: str | None = None
     skills_sh_socket: str | None = None
     skills_sh_gen: str | None = None
@@ -70,6 +72,26 @@ async def load_json_document(
     return json.loads(Path(location).read_text())
 
 
+async def load_text_document(
+    location: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Load a text document from disk or an HTTP endpoint."""
+    if _is_http_location(location):
+        if client is not None:
+            response = await client.get(location)
+            response.raise_for_status()
+            return response.text
+
+        async with httpx.AsyncClient(timeout=30.0) as transient_client:
+            response = await transient_client.get(location)
+            response.raise_for_status()
+            return response.text
+
+    return Path(location).read_text()
+
+
 def _normalize_github_profiles(payload: JsonPayload) -> dict[str, dict[str, Any]]:
     if isinstance(payload, dict) and "profiles" in payload:
         profiles = payload["profiles"]
@@ -92,53 +114,45 @@ async def load_public_batches(
     if not configured:
         return []
 
-    source_names = list(configured)
-    payloads = await asyncio.gather(
+    async def _load_batch(source_name: str, location: str) -> PublicSourceBatch:
+        if source_name == "skills_sh_audits":
+            payload = await load_text_document(location, client=client)
+            return build_skills_sh_audits_batch(payload)
+
+        payload = await load_json_document(location, client=client)
+        if source_name == "koi":
+            return build_koi_batch(payload)
+        if source_name == "clawhub":
+            return build_clawhub_batch(payload)
+        if source_name == "skills_sh_snyk":
+            return build_skills_sh_batch(
+                payload,
+                scanner_name="skills_sh_snyk",
+                layer=RiskLayer.L3_ORCHESTRATION,
+            )
+        if source_name == "skills_sh_socket":
+            return build_skills_sh_batch(
+                payload,
+                scanner_name="skills_sh_socket",
+                layer=RiskLayer.L2_METADATA,
+            )
+        if source_name == "skills_sh_gen":
+            return build_skills_sh_batch(
+                payload,
+                scanner_name="skills_sh_gen",
+                layer=RiskLayer.L3_ORCHESTRATION,
+            )
+        if source_name == "clawsecure":
+            return build_clawsecure_batch(payload)
+        if source_name == "aguara":
+            return build_aguara_batch(payload)
+        if source_name == "github_profiles":
+            return build_github_profile_batch(_normalize_github_profiles(payload))
+        raise ValueError(f"Unsupported source: {source_name}")
+
+    return await asyncio.gather(
         *[
-            load_json_document(location, client=client)
-            for location in configured.values()
+            _load_batch(source_name, location)
+            for source_name, location in configured.items()
         ]
     )
-
-    batches: list[PublicSourceBatch] = []
-    for source_name, payload in zip(source_names, payloads, strict=True):
-        if source_name == "koi":
-            batches.append(build_koi_batch(payload))
-        elif source_name == "clawhub":
-            batches.append(build_clawhub_batch(payload))
-        elif source_name == "skills_sh_snyk":
-            batches.append(
-                build_skills_sh_batch(
-                    payload,
-                    scanner_name="skills_sh_snyk",
-                    layer=RiskLayer.L3_ORCHESTRATION,
-                )
-            )
-        elif source_name == "skills_sh_socket":
-            batches.append(
-                build_skills_sh_batch(
-                    payload,
-                    scanner_name="skills_sh_socket",
-                    layer=RiskLayer.L2_METADATA,
-                )
-            )
-        elif source_name == "skills_sh_gen":
-            batches.append(
-                build_skills_sh_batch(
-                    payload,
-                    scanner_name="skills_sh_gen",
-                    layer=RiskLayer.L3_ORCHESTRATION,
-                )
-            )
-        elif source_name == "clawsecure":
-            batches.append(build_clawsecure_batch(payload))
-        elif source_name == "aguara":
-            batches.append(build_aguara_batch(payload))
-        elif source_name == "github_profiles":
-            batches.append(
-                build_github_profile_batch(_normalize_github_profiles(payload))
-            )
-        else:
-            raise ValueError(f"Unsupported source: {source_name}")
-
-    return batches

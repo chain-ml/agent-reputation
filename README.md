@@ -19,7 +19,7 @@ psql agent_rep < src/migrations/001_initial.sql
 
 # Configure
 cp .env.example .env             # edit with your DATABASE_URL, API tokens
-set -a; source .env; set +a      # load env vars into your shell
+# The CLI auto-loads .env from the repo root
 
 # Run CLI
 uv run agent-rep check <skill-name>
@@ -49,11 +49,31 @@ docker exec -i agent-rep-pg \
 # Configure the app to use the container
 export DATABASE_URL='postgresql://postgres:postgres@localhost:5432/agent_rep'
 cp .env.example .env
-set -a; source .env; set +a
+# The CLI auto-loads .env from the repo root
 
 # Run CLI
 uv run agent-rep check <skill-name>
 ```
+
+For the public `skills.sh` audits feed, the preferred config is:
+
+```bash
+CLAWHUB_MAX_PAGES=5         # optional: stop after N cursor pages
+CLAWHUB_MAX_SKILLS=1000     # optional: stop after N ClawHub skills
+CLAWHUB_DETAIL_FRESHNESS_HOURS=24  # optional: reuse recent ClawHub detail data
+CLAWHUB_DETAIL_MAX_SKILLS=100       # optional: only enrich N uncached ClawHub skills
+CLAWHUB_DETAIL_CONCURRENCY=2        # optional: reduce detail API pressure
+SKILLS_SH_AUDITS_URL=https://skills.sh/audits
+SKILLS_SH_MAX_PAGES=4       # optional: stop after N audit pages
+```
+
+The older `SKILLS_SH_SNYK_URL`, `SKILLS_SH_SOCKET_URL`, and `SKILLS_SH_GEN_URL`
+variables are still supported for direct JSON snapshots, but the combined audits
+page is the normal live-source path. The page/skill caps are useful for
+incremental test runs before scaling up to a full ingest. The ClawHub detail
+freshness window helps avoid refetching owner/detail pages on repeated runs,
+while the detail-skill cap and low concurrency are the main levers for keeping
+the first large run under rate limits.
 
 To stop and remove the container later:
 

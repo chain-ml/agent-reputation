@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -25,6 +26,29 @@ from rich.table import Table
 from agent_rep.db import get_pool
 
 console = Console()
+
+
+def _display_value(value: int | str | None, *, unknown: str = "?") -> str:
+    return unknown if value is None else str(value)
+
+
+def _configure_logging() -> None:
+    """Configure root logging from environment for long-running ingest/debug flows."""
+    level_name = os.environ.get("AGENT_REP_LOG_LEVEL") or os.environ.get(
+        "PYTHONLOGLEVEL",
+    )
+    if not level_name:
+        return
+
+    level = getattr(logging, level_name.upper(), None)
+    if not isinstance(level, int):
+        return
+
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
 
 
 def _run_async(coro):
@@ -62,10 +86,21 @@ def _split_logins(raw: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(login.strip() for login in env_value.split(",") if login.strip())
 
 
+def _coalesce_option(value, fallback):
+    return fallback if value is None else value
+
+
 def _build_public_api_config(
     *,
     koi_url: str | None,
     clawhub_url: str | None,
+    clawhub_max_pages: int | None,
+    clawhub_max_skills: int | None,
+    clawhub_detail_freshness_hours: int | None,
+    clawhub_detail_max_skills: int | None,
+    clawhub_detail_concurrency: int | None,
+    skills_sh_audits_url: str | None,
+    skills_sh_max_pages: int | None,
     skills_sh_snyk_url: str | None,
     skills_sh_socket_url: str | None,
     skills_sh_gen_url: str | None,
@@ -83,6 +118,31 @@ def _build_public_api_config(
         koi_token=env_config.koi_token,
         clawhub_url=clawhub_url or env_config.clawhub_url,
         clawhub_token=env_config.clawhub_token,
+        clawhub_max_pages=_coalesce_option(
+            clawhub_max_pages,
+            env_config.clawhub_max_pages,
+        ),
+        clawhub_max_skills=_coalesce_option(
+            clawhub_max_skills,
+            env_config.clawhub_max_skills,
+        ),
+        clawhub_detail_freshness_hours=_coalesce_option(
+            clawhub_detail_freshness_hours,
+            env_config.clawhub_detail_freshness_hours,
+        ),
+        clawhub_detail_max_skills=_coalesce_option(
+            clawhub_detail_max_skills,
+            env_config.clawhub_detail_max_skills,
+        ),
+        clawhub_detail_concurrency=_coalesce_option(
+            clawhub_detail_concurrency,
+            env_config.clawhub_detail_concurrency,
+        ),
+        skills_sh_audits_url=skills_sh_audits_url or env_config.skills_sh_audits_url,
+        skills_sh_max_pages=_coalesce_option(
+            skills_sh_max_pages,
+            env_config.skills_sh_max_pages,
+        ),
         skills_sh_snyk_url=skills_sh_snyk_url or env_config.skills_sh_snyk_url,
         skills_sh_socket_url=skills_sh_socket_url or env_config.skills_sh_socket_url,
         skills_sh_gen_url=skills_sh_gen_url or env_config.skills_sh_gen_url,
@@ -114,6 +174,7 @@ HOLDOUT_RUBRIC = {
 @click.group()
 def main() -> None:
     """Agent Reputation System - skill safety checker."""
+    _configure_logging()
 
 
 @main.command()
@@ -357,6 +418,25 @@ def sources() -> None:
 @main.command("probe-sources")
 @click.option("--koi-url", type=str, help="Koi API URL")
 @click.option("--clawhub-url", type=str, help="ClawHub metadata URL")
+@click.option("--clawhub-max-pages", type=int, help="Max ClawHub listing pages to fetch")
+@click.option("--clawhub-max-skills", type=int, help="Max ClawHub skills to ingest")
+@click.option(
+    "--clawhub-detail-freshness-hours",
+    type=int,
+    help="Deprecated: owner reuse now comes from the persistent ClawHub owner cache",
+)
+@click.option(
+    "--clawhub-detail-max-skills",
+    type=int,
+    help="Max uncached ClawHub skills to detail-enrich in this run",
+)
+@click.option(
+    "--clawhub-detail-concurrency",
+    type=int,
+    help="Concurrent ClawHub detail requests",
+)
+@click.option("--skills-sh-audits-url", type=str, help="skills.sh audits page URL")
+@click.option("--skills-sh-max-pages", type=int, help="Max skills.sh audit pages to fetch")
 @click.option("--skills-sh-snyk-url", type=str, help="skills.sh Snyk URL")
 @click.option("--skills-sh-socket-url", type=str, help="skills.sh Socket URL")
 @click.option("--skills-sh-gen-url", type=str, help="skills.sh Gen URL")
@@ -381,6 +461,13 @@ def sources() -> None:
 def probe_sources_command(
     koi_url: str | None,
     clawhub_url: str | None,
+    clawhub_max_pages: int | None,
+    clawhub_max_skills: int | None,
+    clawhub_detail_freshness_hours: int | None,
+    clawhub_detail_max_skills: int | None,
+    clawhub_detail_concurrency: int | None,
+    skills_sh_audits_url: str | None,
+    skills_sh_max_pages: int | None,
     skills_sh_snyk_url: str | None,
     skills_sh_socket_url: str | None,
     skills_sh_gen_url: str | None,
@@ -398,6 +485,13 @@ def probe_sources_command(
         config = _build_public_api_config(
             koi_url=koi_url,
             clawhub_url=clawhub_url,
+            clawhub_max_pages=clawhub_max_pages,
+            clawhub_max_skills=clawhub_max_skills,
+            clawhub_detail_freshness_hours=clawhub_detail_freshness_hours,
+            clawhub_detail_max_skills=clawhub_detail_max_skills,
+            clawhub_detail_concurrency=clawhub_detail_concurrency,
+            skills_sh_audits_url=skills_sh_audits_url,
+            skills_sh_max_pages=skills_sh_max_pages,
             skills_sh_snyk_url=skills_sh_snyk_url,
             skills_sh_socket_url=skills_sh_socket_url,
             skills_sh_gen_url=skills_sh_gen_url,
@@ -435,6 +529,7 @@ def probe_sources_command(
 @main.command("ingest-public")
 @click.option("--koi", type=str, help="Koi clawdex JSON file or URL")
 @click.option("--clawhub", type=str, help="ClawHub metadata JSON file or URL")
+@click.option("--skills-sh-audits", type=str, help="skills.sh audits HTML file or URL")
 @click.option("--skills-sh-snyk", type=str, help="skills.sh Snyk JSON file or URL")
 @click.option("--skills-sh-socket", type=str, help="skills.sh Socket JSON file or URL")
 @click.option("--skills-sh-gen", type=str, help="skills.sh Gen JSON file or URL")
@@ -448,6 +543,7 @@ def probe_sources_command(
 def ingest_public(
     koi: str | None,
     clawhub: str | None,
+    skills_sh_audits: str | None,
     skills_sh_snyk: str | None,
     skills_sh_socket: str | None,
     skills_sh_gen: str | None,
@@ -464,6 +560,7 @@ def ingest_public(
         locations = PublicIngestLocations(
             koi=koi,
             clawhub=clawhub,
+            skills_sh_audits=skills_sh_audits,
             skills_sh_snyk=skills_sh_snyk,
             skills_sh_socket=skills_sh_socket,
             skills_sh_gen=skills_sh_gen,
@@ -496,6 +593,25 @@ def ingest_public(
 @main.command("ingest-public-api")
 @click.option("--koi-url", type=str, help="Koi API URL")
 @click.option("--clawhub-url", type=str, help="ClawHub metadata URL")
+@click.option("--clawhub-max-pages", type=int, help="Max ClawHub listing pages to fetch")
+@click.option("--clawhub-max-skills", type=int, help="Max ClawHub skills to ingest")
+@click.option(
+    "--clawhub-detail-freshness-hours",
+    type=int,
+    help="Deprecated: owner reuse now comes from the persistent ClawHub owner cache",
+)
+@click.option(
+    "--clawhub-detail-max-skills",
+    type=int,
+    help="Max uncached ClawHub skills to detail-enrich in this run",
+)
+@click.option(
+    "--clawhub-detail-concurrency",
+    type=int,
+    help="Concurrent ClawHub detail requests",
+)
+@click.option("--skills-sh-audits-url", type=str, help="skills.sh audits page URL")
+@click.option("--skills-sh-max-pages", type=int, help="Max skills.sh audit pages to fetch")
 @click.option("--skills-sh-snyk-url", type=str, help="skills.sh Snyk URL")
 @click.option("--skills-sh-socket-url", type=str, help="skills.sh Socket URL")
 @click.option("--skills-sh-gen-url", type=str, help="skills.sh Gen URL")
@@ -520,6 +636,13 @@ def ingest_public(
 def ingest_public_api(
     koi_url: str | None,
     clawhub_url: str | None,
+    clawhub_max_pages: int | None,
+    clawhub_max_skills: int | None,
+    clawhub_detail_freshness_hours: int | None,
+    clawhub_detail_max_skills: int | None,
+    clawhub_detail_concurrency: int | None,
+    skills_sh_audits_url: str | None,
+    skills_sh_max_pages: int | None,
     skills_sh_snyk_url: str | None,
     skills_sh_socket_url: str | None,
     skills_sh_gen_url: str | None,
@@ -537,6 +660,13 @@ def ingest_public_api(
         config = _build_public_api_config(
             koi_url=koi_url,
             clawhub_url=clawhub_url,
+            clawhub_max_pages=clawhub_max_pages,
+            clawhub_max_skills=clawhub_max_skills,
+            clawhub_detail_freshness_hours=clawhub_detail_freshness_hours,
+            clawhub_detail_max_skills=clawhub_detail_max_skills,
+            clawhub_detail_concurrency=clawhub_detail_concurrency,
+            skills_sh_audits_url=skills_sh_audits_url,
+            skills_sh_max_pages=skills_sh_max_pages,
             skills_sh_snyk_url=skills_sh_snyk_url,
             skills_sh_socket_url=skills_sh_socket_url,
             skills_sh_gen_url=skills_sh_gen_url,
@@ -842,6 +972,415 @@ def holdout_status() -> None:
         )
 
     _run_async(_holdout_status())
+
+
+@main.command("ingest-github-profiles")
+@click.option("--registry", type=str, help="Only enrich skills from this registry")
+@click.option("--limit", default=100, show_default=True, type=int)
+@click.option(
+    "--missing-only/--all",
+    default=True,
+    help="Only fetch profiles for skills without existing GitHub enrichment",
+)
+@click.option(
+    "--github-graphql-url",
+    type=str,
+    help="GitHub GraphQL URL",
+)
+@click.option(
+    "--github-token",
+    type=str,
+    help="GitHub token override (otherwise use GITHUB_TOKEN)",
+)
+def ingest_github_profiles(
+    registry: str | None,
+    limit: int,
+    missing_only: bool,
+    github_graphql_url: str | None,
+    github_token: str | None,
+) -> None:
+    """Fetch GitHub profile signals for developers already seen in the skills table."""
+
+    async def _ingest_github_profiles():
+        from agent_rep.ingest.api_clients import PublicApiConfig
+        from agent_rep.ingest.service import ingest_github_profiles_for_skills
+
+        env_config = PublicApiConfig.from_env()
+        token = github_token or env_config.github_token
+        graphql_url = github_graphql_url or env_config.github_graphql_url
+        if not token:
+            raise click.ClickException("Set GITHUB_TOKEN or pass --github-token")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_github_profiles_for_skills(
+                conn,
+                graphql_url=graphql_url or "https://api.github.com/graphql",
+                token=token,
+                registry=registry,
+                only_missing=missing_only,
+                limit=limit,
+            )
+        await pool.close()
+
+        if not result.source_ids:
+            console.print("[yellow]No matching GitHub logins found to enrich.[/yellow]")
+            return
+
+        console.print(
+            f"[green]Fetched {result.sources_loaded} GitHub source(s)[/green]: "
+            f"{', '.join(result.source_ids)}"
+        )
+        console.print(
+            "Rows written: "
+            f"{result.skills_upserted} skills, "
+            f"{result.scans_inserted} scans, "
+            f"{result.github_profiles_applied} GitHub profile updates"
+        )
+
+    _run_async(_ingest_github_profiles())
+
+
+@main.command("enhance-clawhub-owners")
+@click.option("--top-n", default=100, show_default=True, type=int)
+@click.option(
+    "--clawhub-url",
+    type=str,
+    help="ClawHub API base/listing URL (otherwise use CLAWHUB_URL)",
+)
+@click.option(
+    "--clawhub-token",
+    type=str,
+    help="ClawHub token override (otherwise use CLAWHUB_TOKEN)",
+)
+@click.option(
+    "--concurrency",
+    default=2,
+    show_default=True,
+    type=int,
+    help="Concurrent ClawHub detail requests for targeted owner enrichment",
+)
+def enhance_clawhub_owners_command(
+    top_n: int,
+    clawhub_url: str | None,
+    clawhub_token: str | None,
+    concurrency: int,
+) -> None:
+    """Fetch ClawHub owner handles for the most popular weak-provenance skills."""
+
+    async def _enhance_clawhub_owners():
+        from agent_rep.ingest.api_clients import PublicApiConfig
+        from agent_rep.ingest.service import enhance_clawhub_owners
+
+        env_config = PublicApiConfig.from_env()
+        url = clawhub_url or env_config.clawhub_url
+        token = clawhub_token or env_config.clawhub_token
+        if not url:
+            raise click.ClickException("Set CLAWHUB_URL or pass --clawhub-url")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await enhance_clawhub_owners(
+                conn,
+                clawhub_url=url,
+                token=token,
+                top_n=top_n,
+                concurrency=concurrency,
+            )
+        await pool.close()
+
+        console.print(
+            "[green]Enhanced ClawHub owners[/green]: "
+            f"{result.owners_cached}/{result.candidates_selected} cached, "
+            f"{result.owners_applied} applied to skills"
+        )
+
+    _run_async(_enhance_clawhub_owners())
+
+
+@main.command("ingest-github-repos")
+@click.option("--registry", type=str, help="Only enrich repos for this registry")
+@click.option("--limit", default=100, show_default=True, type=int)
+@click.option(
+    "--missing-only/--all",
+    "missing_only",
+    default=True,
+    help="Only fetch repos missing metadata (default) or refresh all derived repos",
+)
+@click.option(
+    "--github-token",
+    type=str,
+    help="GitHub token override (otherwise use GITHUB_TOKEN)",
+)
+def ingest_github_repos(
+    registry: str | None,
+    limit: int,
+    missing_only: bool,
+    github_token: str | None,
+) -> None:
+    """Fetch GitHub repository credibility signals for skills already in the DB."""
+
+    async def _ingest_github_repos():
+        from agent_rep.ingest.api_clients import PublicApiConfig
+        from agent_rep.ingest.service import ingest_github_repositories_for_skills
+
+        env_config = PublicApiConfig.from_env()
+        token = github_token or env_config.github_token
+        if not token:
+            raise click.ClickException("Set GITHUB_TOKEN or pass --github-token")
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_github_repositories_for_skills(
+                conn,
+                token=token,
+                registry=registry,
+                only_missing=missing_only,
+                limit=limit,
+            )
+        await pool.close()
+
+        if result.repos_requested == 0:
+            console.print("[yellow]No matching GitHub repositories found to enrich.[/yellow]")
+            return
+
+        console.print(
+            f"[green]Fetched GitHub repo metadata[/green]: "
+            f"{result.repos_updated}/{result.repos_requested} repositories updated"
+        )
+
+    _run_async(_ingest_github_repos())
+
+
+@main.command("sus-clawhub")
+@click.option("--max-account-age-days", default=30, show_default=True, type=int)
+@click.option("--limit", default=25, show_default=True, type=int)
+@click.option(
+    "--require-scans/--allow-no-scans",
+    default=False,
+    help="Only show skills with recorded scan signals",
+)
+@click.option(
+    "--known-github-only/--include-unknown-github",
+    default=False,
+    help="Only include skills with known GitHub profile data",
+)
+@click.option("--output", type=click.Path(), help="Optional JSON file to write")
+def suspicious_clawhub(
+    max_account_age_days: int,
+    limit: int,
+    require_scans: bool,
+    known_github_only: bool,
+    output: str | None,
+) -> None:
+    """Show suspicious ClawHub skills from young maintainer accounts."""
+
+    async def _suspicious_clawhub():
+        from agent_rep.ingest.repository import load_suspicious_clawhub_candidates
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            candidates = await load_suspicious_clawhub_candidates(
+                conn,
+                max_account_age_days=max_account_age_days,
+                limit=limit,
+                require_scans=require_scans,
+                known_github_only=known_github_only,
+            )
+        await pool.close()
+
+        payload = [candidate.__dict__ for candidate in candidates]
+        if output:
+            Path(output).write_text(json.dumps(payload, indent=2) + "\n")
+            console.print(f"[green]Wrote suspicious ClawHub candidates to {output}[/green]")
+
+        if not candidates:
+            console.print("[yellow]No suspicious ClawHub candidates matched the filters.[/yellow]")
+            return
+
+        table = Table(
+            title=(
+                "Suspicious ClawHub Candidates "
+                f"(current top-downloads cohort, account age <= {max_account_age_days} days)"
+            )
+        )
+        table.add_column("Skill", style="cyan")
+        table.add_column("GitHub")
+        table.add_column("Age(d)", justify="right")
+        table.add_column("Repos", justify="right")
+        table.add_column("Installs", justify="right")
+        table.add_column("Downloads", justify="right")
+        table.add_column("Stars", justify="right")
+        table.add_column("Max Risk")
+        table.add_column("Scanners")
+
+        for candidate in candidates:
+            table.add_row(
+                candidate.skill_id,
+                candidate.developer_github or "n/a",
+                _display_value(candidate.dev_github_account_age_days, unknown="n/a"),
+                _display_value(candidate.dev_github_public_repos, unknown="n/a"),
+                _display_value(candidate.installs_current, unknown="-"),
+                _display_value(candidate.downloads, unknown="-"),
+                _display_value(candidate.popularity_stars, unknown="-"),
+                candidate.max_risk_level or "n/a",
+                ", ".join(candidate.scanners) or "none",
+            )
+        console.print(table)
+
+    _run_async(_suspicious_clawhub())
+
+
+@main.command("sus-skills-sh")
+@click.option("--limit", default=25, show_default=True, type=int)
+@click.option(
+    "--max-account-age-days",
+    type=int,
+    help="Optional max GitHub account age filter for maintainer triage",
+)
+@click.option("--output", type=click.Path(), help="Optional JSON file to write")
+def suspicious_skills_sh(
+    limit: int,
+    max_account_age_days: int | None,
+    output: str | None,
+) -> None:
+    """Show suspicious skills.sh skills ranked by scanner plus maintainer signals."""
+
+    async def _suspicious_skills_sh():
+        from agent_rep.ingest.repository import load_suspicious_skills_sh_candidates
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            candidates = await load_suspicious_skills_sh_candidates(
+                conn,
+                limit=limit,
+                max_account_age_days=max_account_age_days,
+            )
+        await pool.close()
+
+        payload = [candidate.__dict__ for candidate in candidates]
+        if output:
+            Path(output).write_text(json.dumps(payload, indent=2) + "\n")
+            console.print(f"[green]Wrote suspicious skills.sh candidates to {output}[/green]")
+
+        if not candidates:
+            console.print(
+                "[yellow]No suspicious skills.sh candidates matched the filters.[/yellow]"
+            )
+            return
+
+        title = "Suspicious skills.sh Candidates"
+        if max_account_age_days is not None:
+            title += f" (account age <= {max_account_age_days} days)"
+        table = Table(title=title)
+        table.add_column("Skill", style="cyan")
+        table.add_column("GitHub")
+        table.add_column("Owner")
+        table.add_column("Age (days)", justify="right")
+        table.add_column("Repos", justify="right")
+        table.add_column("Members", justify="right")
+        table.add_column("Stars", justify="right")
+        table.add_column("Signals", justify="right")
+        table.add_column("Risk")
+        table.add_column("Score", justify="right")
+        table.add_column("Scanners")
+
+        for candidate in candidates:
+            table.add_row(
+                candidate.skill_id,
+                candidate.developer_github or "-",
+                candidate.github_owner_type or "?",
+                _display_value(candidate.dev_github_account_age_days),
+                _display_value(candidate.dev_github_public_repos),
+                _display_value(candidate.dev_github_org_members, unknown="-"),
+                _display_value(candidate.repo_stars, unknown="-"),
+                str(candidate.scanner_count),
+                candidate.max_risk_level or "-",
+                f"{candidate.max_risk_score:.2f}" if candidate.max_risk_score is not None else "-",
+                ", ".join(candidate.scanners) or "-",
+            )
+        console.print(table)
+
+    _run_async(_suspicious_skills_sh())
+
+
+@main.command("skills-sh-signal-report")
+@click.option("--top-n", default=25, show_default=True, type=int)
+@click.option(
+    "--max-account-age-days",
+    type=int,
+    help="Optional max GitHub account age filter for maintainer triage",
+)
+@click.option("--output", type=click.Path(), help="Optional JSON file to write")
+def skills_sh_signal_report(
+    top_n: int,
+    max_account_age_days: int | None,
+    output: str | None,
+) -> None:
+    """Show how many top skills.sh candidates require combined scanner and provenance signals."""
+
+    async def _skills_sh_signal_report():
+        from agent_rep.ingest.repository import build_skills_sh_signal_report
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            report = await build_skills_sh_signal_report(
+                conn,
+                top_n=top_n,
+                max_account_age_days=max_account_age_days,
+            )
+        await pool.close()
+
+        payload = {
+            "top_n": report.top_n,
+            "total_candidates": report.total_candidates,
+            "combined_only_count": report.combined_only_count,
+            "combined_only_share": report.combined_only_share,
+            "rows": [row.__dict__ for row in report.rows],
+        }
+        if output:
+            Path(output).write_text(json.dumps(payload, indent=2) + "\n")
+            console.print(f"[green]Wrote skills.sh signal report to {output}[/green]")
+
+        console.print("[bold]skills.sh Combined Signal Report[/bold]")
+        console.print(
+            f"Top {report.top_n}: {report.combined_only_count} "
+            f"({report.combined_only_share:.0%}) require combined scanner + provenance signals"
+        )
+        console.print(f"Total candidate pool: {report.total_candidates}")
+
+        table = Table(title=f"Top {report.top_n} Combined Ranking")
+        table.add_column("Rank", justify="right")
+        table.add_column("Skill", style="cyan")
+        table.add_column("Signals", justify="right")
+        table.add_column("Owner")
+        table.add_column("Age", justify="right")
+        table.add_column("Repos", justify="right")
+        table.add_column("Members", justify="right")
+        table.add_column("Stars", justify="right")
+        table.add_column("Risk")
+        table.add_column("Scanner Rank", justify="right")
+        table.add_column("Prov Rank", justify="right")
+        table.add_column("Combined?")
+
+        for row in report.rows:
+            table.add_row(
+                str(row.combined_rank),
+                row.skill_id,
+                str(row.scanner_count),
+                row.github_owner_type or "?",
+                _display_value(row.dev_github_account_age_days),
+                _display_value(row.dev_github_public_repos),
+                _display_value(row.dev_github_org_members, unknown="-"),
+                _display_value(row.repo_stars, unknown="-"),
+                row.max_risk_level or "-",
+                str(row.scanner_only_rank),
+                str(row.provenance_only_rank),
+                "yes" if row.requires_combined_signals else "no",
+            )
+        console.print(table)
+
+    _run_async(_skills_sh_signal_report())
 
 
 @main.command()

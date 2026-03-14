@@ -10,6 +10,7 @@ import json
 import logging
 import subprocess
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 
 import asyncpg
@@ -208,6 +209,7 @@ async def scan_batch(
     pool: asyncpg.Pool,
     *,
     max_parallel: int = 20,
+    on_progress: Callable[[str, str, int, int], None] | None = None,
 ) -> list[ScanResult]:
     """Run a scanner across a batch of skills with bounded parallelism.
 
@@ -220,14 +222,29 @@ async def scan_batch(
             connection, since asyncpg connections are not safe for concurrent
             in-flight operations.
         max_parallel: Maximum concurrent scans.
+        on_progress: Optional callback(skill_id, status, completed, total).
+            status is one of "stored", "skipped", "failed".
+            Only called on terminal outcomes (not on scan start).
     """
     semaphore = asyncio.Semaphore(max_parallel)
+    total = len(manifest)
+    completed_count = 0
+    lock = asyncio.Lock()
+
+    async def _report(skill_id: str, status: str) -> None:
+        nonlocal completed_count
+        if on_progress is None:
+            return
+        async with lock:
+            completed_count += 1
+            on_progress(skill_id, status, completed_count, total)
 
     async def _scan_one(skill_id: str, skill_path: Path) -> ScanResult | None:
         async with pool.acquire() as conn:
             # Skip if recently scanned
             if not await needs_scan(conn, skill_id, scanner.scanner_name):
                 logger.info("Skipping %s (recently scanned by %s)", skill_id, scanner.scanner_name)
+                await _report(skill_id, "skipped")
                 return None
 
         async with semaphore:
@@ -238,9 +255,11 @@ async def scan_batch(
                 logger.info(
                     "Scanned %s: %d findings", skill_id, result.findings_count
                 )
+                await _report(skill_id, "stored")
                 return result
             except Exception:
                 logger.exception("Failed to scan %s with %s", skill_id, scanner.scanner_name)
+                await _report(skill_id, "failed")
                 return None
 
     tasks = [_scan_one(sid, path) for sid, path in manifest]

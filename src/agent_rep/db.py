@@ -43,6 +43,58 @@ async def needs_scan(
     return result is None
 
 
+async def query_scannable_skills(
+    conn: asyncpg.Connection,
+    scanner_name: str,
+    *,
+    max_age_days: int = 7,
+    limit: int | None = None,
+    registry: str | None = None,
+) -> list[asyncpg.Record]:
+    """Return skills needing scans — set-based query for manifest building.
+
+    Returns skills with a source_url that have no recent scan by the given scanner.
+    """
+    query = """
+        SELECT s.id, s.source_url, s.mcp_server_refs
+        FROM skills s
+        WHERE s.source_url IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM scan_results sr
+            WHERE sr.skill_id = s.id AND sr.scanner_name = $1
+              AND sr.scan_timestamp > NOW() - make_interval(days => $2)
+          )
+    """
+    params: list = [scanner_name, max_age_days]
+
+    if registry:
+        params.append(registry)
+        query += f"  AND s.registry = ${len(params)}\n"
+
+    query += "ORDER BY s.id"
+
+    if limit is not None:
+        params.append(limit)
+        query += f" LIMIT ${len(params)}"
+
+    return await conn.fetch(query, *params)
+
+
+async def update_mcp_server_refs(
+    conn: asyncpg.Connection,
+    skill_id: str,
+    mcp_server_refs: list[str],
+) -> None:
+    """Update the mcp_server_refs JSONB column for a skill."""
+    import json
+
+    await conn.execute(
+        "UPDATE skills SET mcp_server_refs = $2::jsonb WHERE id = $1",
+        skill_id,
+        json.dumps(mcp_server_refs),
+    )
+
+
 async def upsert_data_source(
     conn: asyncpg.Connection,
     source_id: str,

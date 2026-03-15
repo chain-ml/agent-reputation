@@ -73,6 +73,30 @@ class SkillRecord(BaseModel):
     dev_profile_raw: dict[str, Any] | None = None
 
 
+class SkillPopularityRecord(BaseModel):
+    """Source-specific popularity metrics for a skill listing."""
+
+    skill_id: str
+    source_id: str
+    downloads: int | None = None
+    installs_all_time: int | None = None
+    installs_current: int | None = None
+    stars: int | None = None
+    comments: int | None = None
+    versions: int | None = None
+    raw: dict[str, Any] | None = None
+
+
+class ClawHubOwnerRecord(BaseModel):
+    """Cached owner metadata from the ClawHub detail endpoint."""
+
+    skill_slug: str
+    developer_github: str | None = None
+    owner_display_name: str | None = None
+    owner_image_url: str | None = None
+    raw: dict[str, Any] | None = None
+
+
 class DataSourceCheck(BaseModel):
     """Structured result from a Day 0 data source probe."""
 

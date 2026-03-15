@@ -9,7 +9,14 @@ from typing import Any
 import asyncpg
 
 from agent_rep.db import upsert_data_source
-from agent_rep.ingest.base import DataSourceCheck, GroundTruthLabel, SkillRecord
+from agent_rep.ingest.base import (
+    ClawHubOwnerRecord,
+    DataSourceCheck,
+    GroundTruthLabel,
+    SkillPopularityRecord,
+    SkillRecord,
+)
+from agent_rep.ingest.github_repos import GitHubRepoMetadata, extract_github_repo_full_name
 from agent_rep.ingest.pipeline import PublicSourceBatch
 from agent_rep.models import Finding, RiskLayer, ScanResult, Severity
 
@@ -39,6 +46,8 @@ class HoldoutCandidate:
     current_ground_truth_derived_from: list[str]
     scan_count: int
     scanners: list[str]
+    max_risk_level: str | None = None
+    max_risk_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +92,97 @@ class HoldoutReviewPackage:
     current_ground_truth_detail: str | None
     current_ground_truth_derived_from: list[str]
     scans: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class SuspiciousClawHubCandidate:
+    """Potentially suspicious ClawHub skill from the current trending ingest cohort."""
+
+    skill_id: str
+    source_url: str | None
+    developer_github: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
+    dev_github_contributions_last_year: int | None
+    installs_current: int | None
+    installs_all_time: int | None
+    downloads: int | None
+    popularity_stars: int | None
+    scan_count: int
+    scanners: list[str]
+    max_risk_level: str | None
+    max_risk_score: float | None
+
+
+@dataclass(frozen=True)
+class SuspiciousSkillsShCandidate:
+    """Potentially suspicious skills.sh skill ranked by scanner and maintainer signals."""
+
+    skill_id: str
+    source_url: str | None
+    developer_github: str | None
+    github_owner_type: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
+    dev_github_contributions_last_year: int | None
+    dev_github_org_members: int | None
+    repo_stars: int | None
+    repo_forks: int | None
+    repo_archived: bool | None
+    scan_count: int
+    scanner_count: int
+    scanners: list[str]
+    max_risk_level: str | None
+    max_risk_score: float | None
+
+
+@dataclass(frozen=True)
+class SkillsShSignalReportRow:
+    """One ranked skills.sh item annotated with single-signal comparison ranks."""
+
+    skill_id: str
+    developer_github: str | None
+    github_owner_type: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
+    dev_github_org_members: int | None
+    repo_stars: int | None
+    scanner_count: int
+    scan_count: int
+    scanners: list[str]
+    max_risk_level: str | None
+    max_risk_score: float | None
+    combined_rank: int
+    scanner_only_rank: int
+    provenance_only_rank: int
+    requires_combined_signals: bool
+
+
+@dataclass(frozen=True)
+class SkillsShSignalReport:
+    """Summary of how much the top-N list depends on combining signal families."""
+
+    top_n: int
+    total_candidates: int
+    combined_only_count: int
+    combined_only_share: float
+    rows: list[SkillsShSignalReportRow]
+
+
+@dataclass(frozen=True)
+class ClawHubOwnerEnhancementCandidate:
+    """Popular ClawHub skill queued for owner/detail enrichment."""
+
+    skill_id: str
+    skill_slug: str
+    installs_current: int | None
+    installs_all_time: int | None
+    downloads: int | None
+    popularity_stars: int | None
+    developer_github: str | None
+    github_owner_type: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
 
 
 def _jsonb(value: Any) -> str:
@@ -179,7 +279,7 @@ async def upsert_skill_record(conn: asyncpg.Connection, skill: SkillRecord) -> N
         skill.dev_github_public_repos,
         skill.dev_github_contributions_last_year,
         skill.dev_skills_published,
-        _jsonb(skill.dev_profile_raw),
+        _jsonb(skill.dev_profile_raw) if skill.dev_profile_raw is not None else None,
         GroundTruthLabel.UNKNOWN.value,
     )
 
@@ -243,6 +343,155 @@ async def apply_github_profile(
     )
 
 
+async def upsert_github_repo(
+    conn: asyncpg.Connection,
+    repo: GitHubRepoMetadata,
+) -> None:
+    """Persist repo-level GitHub metadata for later credibility scoring."""
+    await conn.execute(
+        """
+        INSERT INTO github_repos (
+            repo_full_name,
+            owner_login,
+            repo_name,
+            stars,
+            forks,
+            watchers,
+            archived,
+            repo_created_at,
+            repo_updated_at,
+            raw,
+            last_enriched_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW()
+        )
+        ON CONFLICT (repo_full_name) DO UPDATE SET
+            stars = EXCLUDED.stars,
+            forks = EXCLUDED.forks,
+            watchers = EXCLUDED.watchers,
+            archived = EXCLUDED.archived,
+            repo_created_at = EXCLUDED.repo_created_at,
+            repo_updated_at = EXCLUDED.repo_updated_at,
+            raw = EXCLUDED.raw,
+            last_enriched_at = NOW()
+        """,
+        repo.repo_full_name,
+        repo.owner_login,
+        repo.repo_name,
+        repo.stars,
+        repo.forks,
+        repo.watchers,
+        repo.archived,
+        repo.repo_created_at,
+        repo.repo_updated_at,
+        _jsonb(repo.raw),
+    )
+
+
+async def upsert_skill_popularity(
+    conn: asyncpg.Connection,
+    metric: SkillPopularityRecord,
+) -> None:
+    """Persist source-specific popularity metrics for a skill."""
+    await conn.execute(
+        """
+        INSERT INTO skill_popularity_metrics (
+            skill_id,
+            source_id,
+            downloads,
+            installs_all_time,
+            installs_current,
+            stars,
+            comments,
+            versions,
+            raw,
+            last_observed_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, NOW()
+        )
+        ON CONFLICT (skill_id, source_id) DO UPDATE SET
+            downloads = EXCLUDED.downloads,
+            installs_all_time = EXCLUDED.installs_all_time,
+            installs_current = EXCLUDED.installs_current,
+            stars = EXCLUDED.stars,
+            comments = EXCLUDED.comments,
+            versions = EXCLUDED.versions,
+            raw = EXCLUDED.raw,
+            last_observed_at = NOW()
+        """,
+        metric.skill_id,
+        metric.source_id,
+        metric.downloads,
+        metric.installs_all_time,
+        metric.installs_current,
+        metric.stars,
+        metric.comments,
+        metric.versions,
+        _jsonb(metric.raw or {}),
+    )
+
+
+async def upsert_clawhub_owner(
+    conn: asyncpg.Connection,
+    owner: ClawHubOwnerRecord,
+) -> None:
+    """Persist a ClawHub owner lookup for reuse across future ingests."""
+    await conn.execute(
+        """
+        INSERT INTO clawhub_skill_owners (
+            skill_slug,
+            developer_github,
+            owner_display_name,
+            owner_image_url,
+            raw,
+            first_observed_at,
+            last_observed_at
+        ) VALUES (
+            $1, $2, $3, $4, $5::jsonb, NOW(), NOW()
+        )
+        ON CONFLICT (skill_slug) DO UPDATE SET
+            developer_github = COALESCE(
+                EXCLUDED.developer_github,
+                clawhub_skill_owners.developer_github
+            ),
+            owner_display_name = COALESCE(
+                EXCLUDED.owner_display_name,
+                clawhub_skill_owners.owner_display_name
+            ),
+            owner_image_url = COALESCE(
+                EXCLUDED.owner_image_url,
+                clawhub_skill_owners.owner_image_url
+            ),
+            raw = COALESCE(EXCLUDED.raw, clawhub_skill_owners.raw),
+            last_observed_at = NOW()
+        """,
+        owner.skill_slug,
+        owner.developer_github,
+        owner.owner_display_name,
+        owner.owner_image_url,
+        _jsonb(owner.raw or {}),
+    )
+
+
+async def apply_clawhub_owner(
+    conn: asyncpg.Connection,
+    owner: ClawHubOwnerRecord,
+) -> None:
+    """Fan out cached ClawHub owner handles onto matching skills rows."""
+    await conn.execute(
+        """
+        UPDATE skills
+        SET
+            developer_github = COALESCE(skills.developer_github, $2),
+            updated_at = NOW()
+        WHERE registry = 'clawhub'
+          AND name = $1
+        """,
+        owner.skill_slug,
+        owner.developer_github,
+    )
+
+
 async def persist_public_batch(
     conn: asyncpg.Connection,
     batch: PublicSourceBatch,
@@ -256,6 +505,9 @@ async def persist_public_batch(
 
     for github_login, profile in batch.github_profiles.items():
         await apply_github_profile(conn, github_login, profile)
+
+    for metric in batch.skill_popularity:
+        await upsert_skill_popularity(conn, metric)
 
     for scan in batch.scans:
         await insert_scan_result(conn, scan)
@@ -350,6 +602,118 @@ async def load_labeled_skill_dataset(
     return dataset, truth
 
 
+RISK_RANK_SQL = """
+    CASE scan_results.risk_level
+        WHEN 'CRITICAL' THEN 4
+        WHEN 'HIGH' THEN 3
+        WHEN 'MEDIUM' THEN 2
+        WHEN 'LOW' THEN 1
+        ELSE 0
+    END
+"""
+
+RISK_LEVEL_ORDER = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "MEDIUM": 2,
+    "LOW": 1,
+}
+
+
+def _risk_rank(level: str | None) -> int:
+    return RISK_LEVEL_ORDER.get(level or "", 0)
+
+
+def _provenance_bucket(candidate: SuspiciousSkillsShCandidate) -> int:
+    owner_type = candidate.github_owner_type
+    age_days = candidate.dev_github_account_age_days
+    public_repos = candidate.dev_github_public_repos
+    org_members = candidate.dev_github_org_members
+    stars = candidate.repo_stars
+
+    if candidate.repo_archived is True:
+        return 0
+    if (
+        (age_days is None or age_days <= 90)
+        and (public_repos is None or public_repos <= 5)
+        and (stars is None or stars <= 50)
+    ):
+        return 0
+    if (
+        (age_days is None or age_days <= 365)
+        and (public_repos is None or public_repos <= 20)
+        and (stars is None or stars <= 250)
+    ):
+        return 1
+    if (
+        owner_type == "Organization"
+        and age_days is not None
+        and age_days >= 365
+        and (public_repos or 0) >= 100
+        and (org_members or 0) >= 10
+        and (stars or 0) >= 100
+    ):
+        return 4
+    if (stars or 0) >= 1000:
+        return 3
+    return 2
+
+
+def _provenance_sort_key(candidate: SuspiciousSkillsShCandidate) -> tuple[Any, ...]:
+    return (
+        _provenance_bucket(candidate),
+        -(candidate.repo_archived is True),
+        candidate.dev_github_account_age_days
+        if candidate.dev_github_account_age_days is not None
+        else 999999,
+        candidate.dev_github_public_repos
+        if candidate.dev_github_public_repos is not None
+        else 999999,
+        candidate.dev_github_org_members
+        if candidate.dev_github_org_members is not None
+        else 999999,
+        candidate.repo_stars if candidate.repo_stars is not None else 999999,
+        candidate.dev_github_contributions_last_year
+        if candidate.dev_github_contributions_last_year is not None
+        else 999999,
+        candidate.skill_id,
+    )
+
+
+def _scanner_sort_key(candidate: SuspiciousSkillsShCandidate) -> tuple[Any, ...]:
+    return (
+        -candidate.scanner_count,
+        -_risk_rank(candidate.max_risk_level),
+        -(candidate.max_risk_score or -1.0),
+        -candidate.scan_count,
+        candidate.skill_id,
+    )
+
+
+def _combined_sort_key(candidate: SuspiciousSkillsShCandidate) -> tuple[Any, ...]:
+    return (
+        _provenance_bucket(candidate),
+        -candidate.scanner_count,
+        -_risk_rank(candidate.max_risk_level),
+        -(candidate.max_risk_score or -1.0),
+        candidate.repo_stars if candidate.repo_stars is not None else -1,
+        candidate.dev_github_account_age_days
+        if candidate.dev_github_account_age_days is not None
+        else 999999,
+        candidate.dev_github_public_repos
+        if candidate.dev_github_public_repos is not None
+        else 999999,
+        candidate.dev_github_org_members
+        if candidate.dev_github_org_members is not None
+        else 999999,
+        candidate.dev_github_contributions_last_year
+        if candidate.dev_github_contributions_last_year is not None
+        else 999999,
+        -candidate.scan_count,
+        candidate.skill_id,
+    )
+
+
 def _row_to_holdout_candidate(
     row: asyncpg.Record | dict[str, Any],
     *,
@@ -368,7 +732,194 @@ def _row_to_holdout_candidate(
         current_ground_truth_derived_from=row.get("ground_truth_derived_from") or [],
         scan_count=row.get("scan_count") or 0,
         scanners=list(row.get("scanners") or []),
+        max_risk_level=row.get("max_risk_level"),
+        max_risk_score=row.get("max_risk_score"),
     )
+
+
+async def load_github_logins_for_skills(
+    conn: asyncpg.Connection,
+    *,
+    registry: str | None = None,
+    only_missing: bool = True,
+    limit: int = 100,
+) -> list[str]:
+    """Load distinct developer GitHub logins from skills for profile enrichment."""
+    where_clauses = ["developer_github IS NOT NULL", "developer_github != ''"]
+    if registry:
+        where_clauses.append("registry = $1")
+    if only_missing:
+        where_clauses.append(
+            "("
+            "dev_profile_raw IS NULL "
+            "OR dev_profile_raw = 'null'::jsonb "
+            "OR dev_profile_raw ->> 'github_owner_type' IS NULL "
+            "OR ("
+            "  dev_profile_raw ->> 'github_owner_type' = 'Organization' "
+            "  AND dev_profile_raw ->> 'github_org_members' IS NULL"
+            ")"
+            ")"
+        )
+
+    sql = f"""
+        SELECT developer_github, COUNT(*) AS skill_count
+        FROM skills
+        WHERE {' AND '.join(where_clauses)}
+        GROUP BY developer_github
+        ORDER BY skill_count DESC, developer_github
+        LIMIT ${2 if registry else 1}
+    """
+    args: tuple[object, ...]
+    if registry:
+        args = (registry, limit)
+    else:
+        args = (limit,)
+
+    rows = await conn.fetch(sql, *args)
+    return [row["developer_github"] for row in rows]
+
+
+async def load_recent_clawhub_detail_cache(
+    conn: asyncpg.Connection,
+    *,
+    freshness_hours: int,
+) -> dict[str, str | None]:
+    """Load recently enriched ClawHub detail data keyed by slug/name."""
+    rows = await conn.fetch(
+        """
+        SELECT DISTINCT ON (name)
+            name,
+            developer_github
+        FROM skills
+        WHERE registry = 'clawhub'
+          AND updated_at >= NOW() - ($1 * INTERVAL '1 hour')
+        ORDER BY name, updated_at DESC
+        """,
+        freshness_hours,
+    )
+    return {row["name"]: row.get("developer_github") for row in rows if row.get("name")}
+
+
+async def load_clawhub_owner_cache(conn: asyncpg.Connection) -> dict[str, str | None]:
+    """Load all cached ClawHub owner mappings keyed by skill slug."""
+    rows = await conn.fetch(
+        """
+        SELECT skill_slug, developer_github
+        FROM clawhub_skill_owners
+        ORDER BY skill_slug
+        """
+    )
+    return {
+        row["skill_slug"]: row.get("developer_github")
+        for row in rows
+        if row.get("skill_slug")
+    }
+
+
+async def load_clawhub_owner_enrichment_candidates(
+    conn: asyncpg.Connection,
+    *,
+    limit: int = 100,
+) -> list[ClawHubOwnerEnhancementCandidate]:
+    """Load popular ClawHub skills whose provenance is missing or still weak."""
+    rows = await conn.fetch(
+        """
+        SELECT
+            skills.id,
+            skills.name AS skill_slug,
+            skills.developer_github,
+            skills.dev_profile_raw ->> 'github_owner_type' AS github_owner_type,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            popularity.installs_current,
+            popularity.installs_all_time,
+            popularity.downloads,
+            popularity.stars AS popularity_stars
+        FROM skills
+        JOIN skill_popularity_metrics AS popularity
+          ON popularity.skill_id = skills.id
+         AND popularity.source_id = 'clawhub_metadata'
+        LEFT JOIN clawhub_skill_owners AS owners
+          ON owners.skill_slug = skills.name
+        WHERE skills.registry = 'clawhub'
+          AND (
+              skills.developer_github IS NULL
+              OR skills.dev_profile_raw IS NULL
+              OR skills.dev_profile_raw = 'null'::jsonb
+              OR skills.dev_profile_raw ->> 'github_owner_type' IS NULL
+              OR skills.dev_github_account_age_days IS NULL
+              OR skills.dev_github_public_repos IS NULL
+          )
+          AND owners.skill_slug IS NULL
+        ORDER BY
+            COALESCE(popularity.installs_current, 0) DESC,
+            COALESCE(popularity.downloads, 0) DESC,
+            COALESCE(popularity.stars, 0) DESC,
+            skills.id
+        LIMIT $1
+        """,
+        limit,
+    )
+    return [
+        ClawHubOwnerEnhancementCandidate(
+            skill_id=row["id"],
+            skill_slug=row["skill_slug"],
+            installs_current=row.get("installs_current"),
+            installs_all_time=row.get("installs_all_time"),
+            downloads=row.get("downloads"),
+            popularity_stars=row.get("popularity_stars"),
+            developer_github=row.get("developer_github"),
+            github_owner_type=row.get("github_owner_type"),
+            dev_github_account_age_days=row.get("dev_github_account_age_days"),
+            dev_github_public_repos=row.get("dev_github_public_repos"),
+        )
+        for row in rows
+    ]
+
+
+async def load_github_repositories_for_skills(
+    conn: asyncpg.Connection,
+    *,
+    registry: str | None = None,
+    only_missing: bool = True,
+    limit: int = 100,
+) -> list[str]:
+    """Load distinct owner/repo names derived from skill source URLs."""
+    where_clauses = ["source_url IS NOT NULL", "source_url != ''"]
+    args: tuple[object, ...] = ()
+    if registry:
+        where_clauses.append("registry = $1")
+        args = (registry,)
+
+    rows = await conn.fetch(
+        f"""
+        SELECT source_url
+        FROM skills
+        WHERE {' AND '.join(where_clauses)}
+        """,
+        *args,
+    )
+    repo_names: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        repo_full_name = extract_github_repo_full_name(row.get("source_url"))
+        if repo_full_name and repo_full_name not in seen:
+            seen.add(repo_full_name)
+            repo_names.append(repo_full_name)
+
+    if only_missing and repo_names:
+        existing_rows = await conn.fetch(
+            "SELECT repo_full_name FROM github_repos WHERE repo_full_name = ANY($1::text[])",
+            repo_names,
+        )
+        existing = {row["repo_full_name"] for row in existing_rows}
+        repo_names = [
+            repo_full_name
+            for repo_full_name in repo_names
+            if repo_full_name not in existing
+        ]
+
+    return repo_names[:limit]
 
 
 async def load_holdout_candidates(
@@ -390,6 +941,22 @@ async def load_holdout_candidates(
             skills.ground_truth_detail,
             skills.ground_truth_derived_from,
             COUNT(scan_results.id) AS scan_count,
+            MAX(scan_results.risk_score) AS max_risk_score,
+            CASE MAX(
+                CASE scan_results.risk_level
+                    WHEN 'CRITICAL' THEN 4
+                    WHEN 'HIGH' THEN 3
+                    WHEN 'MEDIUM' THEN 2
+                    WHEN 'LOW' THEN 1
+                    ELSE 0
+                END
+            )
+                WHEN 4 THEN 'CRITICAL'
+                WHEN 3 THEN 'HIGH'
+                WHEN 2 THEN 'MEDIUM'
+                WHEN 1 THEN 'LOW'
+                ELSE NULL
+            END AS max_risk_level,
             ARRAY_AGG(DISTINCT scan_results.scanner_name)
                 FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
         FROM skills
@@ -411,9 +978,34 @@ async def load_holdout_candidates(
     malicious_rows = await conn.fetch(
         f"""
         {base_select}
-          AND skills.ground_truth_label = 'MALICIOUS'
+          AND COALESCE(skills.ground_truth_label, 'UNKNOWN') != 'SAFE'
         {group_by}
-        ORDER BY scan_count DESC, skills.id
+        HAVING skills.ground_truth_label = 'MALICIOUS' OR COUNT(scan_results.id) > 0
+        ORDER BY
+            CASE
+                WHEN skills.ground_truth_label = 'MALICIOUS' THEN 0
+                WHEN COALESCE(skills.dev_github_account_age_days, 999999) <= 30 THEN 1
+                ELSE 2
+            END,
+            CASE MAX(
+                CASE scan_results.risk_level
+                    WHEN 'CRITICAL' THEN 4
+                    WHEN 'HIGH' THEN 3
+                    WHEN 'MEDIUM' THEN 2
+                    WHEN 'LOW' THEN 1
+                    ELSE 0
+                END
+            )
+                WHEN 4 THEN 4
+                WHEN 3 THEN 3
+                WHEN 2 THEN 2
+                WHEN 1 THEN 1
+                ELSE 0
+            END DESC,
+            MAX(scan_results.risk_score) DESC NULLS LAST,
+            skills.dev_github_account_age_days ASC NULLS LAST,
+            scan_count DESC,
+            skills.id
         LIMIT $1
         """,
         malicious_limit,
@@ -426,6 +1018,7 @@ async def load_holdout_candidates(
         ORDER BY
             skills.dev_github_public_repos DESC NULLS LAST,
             skills.dev_github_account_age_days DESC NULLS LAST,
+            MAX(scan_results.risk_score) ASC NULLS FIRST,
             scan_count DESC,
             skills.id
         LIMIT $1
@@ -442,6 +1035,330 @@ async def load_holdout_candidates(
             for row in safe_rows
         ],
     }
+
+
+def _row_to_suspicious_clawhub_candidate(
+    row: asyncpg.Record | dict[str, Any],
+) -> SuspiciousClawHubCandidate:
+    return SuspiciousClawHubCandidate(
+        skill_id=row["id"],
+        source_url=row.get("source_url"),
+        developer_github=row.get("developer_github"),
+        dev_github_account_age_days=row.get("dev_github_account_age_days"),
+        dev_github_public_repos=row.get("dev_github_public_repos"),
+        dev_github_contributions_last_year=row.get("dev_github_contributions_last_year"),
+        installs_current=row.get("installs_current"),
+        installs_all_time=row.get("installs_all_time"),
+        downloads=row.get("downloads"),
+        popularity_stars=row.get("popularity_stars"),
+        scan_count=row.get("scan_count") or 0,
+        scanners=list(row.get("scanners") or []),
+        max_risk_level=row.get("max_risk_level"),
+        max_risk_score=row.get("max_risk_score"),
+    )
+
+
+def _row_to_suspicious_skills_sh_candidate(
+    row: asyncpg.Record | dict[str, Any],
+) -> SuspiciousSkillsShCandidate:
+    return SuspiciousSkillsShCandidate(
+        skill_id=row["id"],
+        source_url=row.get("source_url"),
+        developer_github=row.get("developer_github"),
+        github_owner_type=row.get("github_owner_type"),
+        dev_github_account_age_days=row.get("dev_github_account_age_days"),
+        dev_github_public_repos=row.get("dev_github_public_repos"),
+        dev_github_contributions_last_year=row.get("dev_github_contributions_last_year"),
+        dev_github_org_members=row.get("dev_github_org_members"),
+        repo_stars=row.get("repo_stars"),
+        repo_forks=row.get("repo_forks"),
+        repo_archived=row.get("repo_archived"),
+        scan_count=row.get("scan_count") or 0,
+        scanner_count=row.get("scanner_count") or 0,
+        scanners=list(row.get("scanners") or []),
+        max_risk_level=row.get("max_risk_level"),
+        max_risk_score=row.get("max_risk_score"),
+    )
+
+
+async def load_suspicious_clawhub_candidates(
+    conn: asyncpg.Connection,
+    *,
+    max_account_age_days: int = 30,
+    limit: int = 25,
+    require_scans: bool = False,
+    known_github_only: bool = False,
+) -> list[SuspiciousClawHubCandidate]:
+    """Load suspicious candidates from the current ClawHub ingest cohort."""
+    having_clause = "HAVING COUNT(scan_results.id) > 0" if require_scans else ""
+    known_github_clause = ""
+    if known_github_only:
+        known_github_clause = """
+          AND skills.dev_profile_raw IS NOT NULL
+          AND skills.dev_profile_raw != 'null'::jsonb
+          AND (
+              skills.dev_github_account_age_days IS NOT NULL
+              OR skills.dev_github_public_repos IS NOT NULL
+          )
+        """
+    rows = await conn.fetch(
+        f"""
+        SELECT
+            skills.id,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_profile_raw ->> 'github_owner_type' AS github_owner_type,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.dev_github_contributions_last_year,
+            popularity.installs_current,
+            popularity.installs_all_time,
+            popularity.downloads,
+            popularity.stars AS popularity_stars,
+            NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int
+                AS dev_github_org_members,
+            COUNT(scan_results.id) AS scan_count,
+            MAX(scan_results.risk_score) AS max_risk_score,
+            CASE MAX({RISK_RANK_SQL})
+                WHEN 4 THEN 'CRITICAL'
+                WHEN 3 THEN 'HIGH'
+                WHEN 2 THEN 'MEDIUM'
+                WHEN 1 THEN 'LOW'
+                ELSE NULL
+            END AS max_risk_level,
+            ARRAY_AGG(DISTINCT scan_results.scanner_name)
+                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+        FROM skills
+        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        LEFT JOIN skill_popularity_metrics AS popularity
+            ON popularity.skill_id = skills.id
+           AND popularity.source_id = 'clawhub_metadata'
+        WHERE skills.registry = 'clawhub'
+          AND skills.developer_github IS NOT NULL
+          {known_github_clause}
+          AND (
+              skills.dev_github_account_age_days IS NULL
+              OR skills.dev_github_account_age_days <= $1
+          )
+          AND skills.in_holdout_set = FALSE
+        GROUP BY
+            skills.id,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_profile_raw ->> 'github_owner_type',
+            popularity.installs_current,
+            popularity.installs_all_time,
+            popularity.downloads,
+            popularity.stars,
+            NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.dev_github_contributions_last_year
+        {having_clause}
+        ORDER BY
+            CASE
+                WHEN skills.dev_profile_raw IS NOT NULL
+                 AND skills.dev_profile_raw != 'null'::jsonb
+                 AND (
+                     skills.dev_github_account_age_days IS NOT NULL
+                     OR skills.dev_github_public_repos IS NOT NULL
+                )
+                THEN 0
+                ELSE 1
+            END ASC,
+            COALESCE(popularity.installs_current, 0) DESC,
+            COALESCE(popularity.downloads, 0) DESC,
+            COALESCE(popularity.stars, 0) DESC,
+            COALESCE(skills.dev_github_account_age_days, 999999) ASC,
+            COALESCE(skills.dev_github_public_repos, 999999) ASC,
+            COALESCE(skills.dev_github_contributions_last_year, 999999) ASC,
+            MAX({RISK_RANK_SQL}) DESC,
+            MAX(scan_results.risk_score) DESC NULLS LAST,
+            COUNT(scan_results.id) DESC,
+            skills.id
+        LIMIT $2
+        """,
+        max_account_age_days,
+        limit,
+    )
+    return [_row_to_suspicious_clawhub_candidate(row) for row in rows]
+
+
+async def load_suspicious_skills_sh_candidates(
+    conn: asyncpg.Connection,
+    *,
+    limit: int | None = 25,
+    max_account_age_days: int | None = None,
+) -> list[SuspiciousSkillsShCandidate]:
+    """Load suspicious skills.sh candidates ranked by scanner and maintainer signals."""
+    age_clause = ""
+    limit_clause = ""
+    args: list[object] = []
+    if max_account_age_days is None:
+        pass
+    else:
+        age_clause = """
+          AND (
+              skills.dev_github_account_age_days IS NULL
+              OR skills.dev_github_account_age_days <= $1
+          )
+        """
+        args.append(max_account_age_days)
+
+    if limit is not None:
+        args.append(limit)
+        limit_clause = f"\n        LIMIT ${len(args)}"
+
+    rows = await conn.fetch(
+        f"""
+        SELECT
+            skills.id,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_profile_raw ->> 'github_owner_type' AS github_owner_type,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.dev_github_contributions_last_year,
+            NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int
+                AS dev_github_org_members,
+            github_repos.stars AS repo_stars,
+            github_repos.forks AS repo_forks,
+            github_repos.archived AS repo_archived,
+            COUNT(scan_results.id) AS scan_count,
+            COUNT(DISTINCT scan_results.scanner_name) AS scanner_count,
+            MAX(scan_results.risk_score) AS max_risk_score,
+            CASE MAX({RISK_RANK_SQL})
+                WHEN 4 THEN 'CRITICAL'
+                WHEN 3 THEN 'HIGH'
+                WHEN 2 THEN 'MEDIUM'
+                WHEN 1 THEN 'LOW'
+                ELSE NULL
+            END AS max_risk_level,
+            ARRAY_AGG(DISTINCT scan_results.scanner_name)
+                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+        FROM skills
+        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        LEFT JOIN github_repos ON github_repos.repo_full_name = (
+            CASE
+                WHEN skills.source_url LIKE 'https://skills.sh/%'
+                THEN split_part(
+                    regexp_replace(skills.source_url, '^https://skills\\.sh/', ''),
+                    '/',
+                    1
+                )
+                  || '/' ||
+                  split_part(
+                      regexp_replace(skills.source_url, '^https://skills\\.sh/', ''),
+                      '/',
+                      2
+                  )
+                WHEN skills.source_url LIKE 'https://github.com/%'
+                THEN split_part(
+                    regexp_replace(skills.source_url, '^https://github\\.com/', ''),
+                    '/',
+                    1
+                )
+                  || '/' ||
+                  split_part(
+                      regexp_replace(skills.source_url, '^https://github\\.com/', ''),
+                      '/',
+                      2
+                  )
+                ELSE NULL
+            END
+        )
+        WHERE skills.registry = 'skills_sh'
+          AND skills.developer_github IS NOT NULL
+          AND skills.in_holdout_set = FALSE
+          AND COALESCE(skills.ground_truth_label, 'UNKNOWN') != 'SAFE'
+          {age_clause}
+        GROUP BY
+            skills.id,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_profile_raw ->> 'github_owner_type',
+            NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.dev_github_contributions_last_year,
+            github_repos.stars,
+            github_repos.forks,
+            github_repos.archived
+        HAVING COUNT(scan_results.id) > 0
+        ORDER BY skills.id
+        {limit_clause}
+        """,
+        *args,
+    )
+    candidates = [_row_to_suspicious_skills_sh_candidate(row) for row in rows]
+    return sorted(candidates, key=_combined_sort_key)
+
+
+async def build_skills_sh_signal_report(
+    conn: asyncpg.Connection,
+    *,
+    top_n: int = 25,
+    max_account_age_days: int | None = None,
+) -> SkillsShSignalReport:
+    """Compare the combined suspicious ranking against scanner-only and provenance-only lists."""
+    candidates = await load_suspicious_skills_sh_candidates(
+        conn,
+        limit=None,
+        max_account_age_days=max_account_age_days,
+    )
+    combined = sorted(candidates, key=_combined_sort_key)
+    scanner_only = sorted(candidates, key=_scanner_sort_key)
+    provenance_only = sorted(candidates, key=_provenance_sort_key)
+
+    scanner_ranks = {
+        candidate.skill_id: index
+        for index, candidate in enumerate(scanner_only, start=1)
+    }
+    provenance_ranks = {
+        candidate.skill_id: index
+        for index, candidate in enumerate(provenance_only, start=1)
+    }
+
+    rows: list[SkillsShSignalReportRow] = []
+    combined_only_count = 0
+    for combined_rank, candidate in enumerate(combined[:top_n], start=1):
+        scanner_rank = scanner_ranks[candidate.skill_id]
+        provenance_rank = provenance_ranks[candidate.skill_id]
+        requires_combined = scanner_rank > top_n and provenance_rank > top_n
+        if requires_combined:
+            combined_only_count += 1
+        rows.append(
+            SkillsShSignalReportRow(
+                skill_id=candidate.skill_id,
+                developer_github=candidate.developer_github,
+                github_owner_type=candidate.github_owner_type,
+                dev_github_account_age_days=candidate.dev_github_account_age_days,
+                dev_github_public_repos=candidate.dev_github_public_repos,
+                dev_github_org_members=candidate.dev_github_org_members,
+                repo_stars=candidate.repo_stars,
+                scanner_count=candidate.scanner_count,
+                scan_count=candidate.scan_count,
+                scanners=candidate.scanners,
+                max_risk_level=candidate.max_risk_level,
+                max_risk_score=candidate.max_risk_score,
+                combined_rank=combined_rank,
+                scanner_only_rank=scanner_rank,
+                provenance_only_rank=provenance_rank,
+                requires_combined_signals=requires_combined,
+            )
+        )
+
+    top_count = len(rows)
+    combined_only_share = (
+        combined_only_count / top_count if top_count else 0.0
+    )
+    return SkillsShSignalReport(
+        top_n=top_n,
+        total_candidates=len(candidates),
+        combined_only_count=combined_only_count,
+        combined_only_share=combined_only_share,
+        rows=rows,
+    )
 
 
 async def apply_holdout_decisions(

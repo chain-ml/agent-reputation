@@ -257,23 +257,24 @@ async def _run_scan_for_entries(
                 )
 
     fetched_map: dict[str, object] = {}
+    fetched_list: list = []
     if skills_to_fetch:
         console.print(f"Fetching {len(skills_to_fetch)} source repos...")
-        fetched = await fetch_batch(
+        fetched_list = await fetch_batch(
             skills_to_fetch,
             cache_dir=cache_dir,
             max_parallel=parallel,
         )
         console.print(
-            f"Fetched [green]{len(fetched)}[/green] / {len(skills_to_fetch)} repos"
+            f"Fetched [green]{len(fetched_list)}[/green] / {len(skills_to_fetch)} repos"
         )
-        fetched_map = {fs.skill_id: fs for fs in fetched}
+        fetched_map = {fs.skill_id: fs for fs in fetched_list}
 
     if not fetched_map and not has_metadata_scanners:
         console.print("[red]No sources fetched successfully.[/red]")
         return
 
-    for fetched_skill in fetched:
+    for fetched_skill in fetched_list:
         meta = parse_skill_md(fetched_skill.local_path)
         if meta and meta.mcp_servers:
             async with pool.acquire() as conn:

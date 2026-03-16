@@ -1136,6 +1136,16 @@ async def load_suspicious_clawhub_candidates(
         """
     rows = await conn.fetch(
         f"""
+        WITH latest_scans AS (
+            SELECT DISTINCT ON (sr.skill_id, sr.scanner_name)
+                sr.skill_id,
+                sr.scanner_name,
+                sr.risk_score,
+                sr.risk_level,
+                sr.id
+            FROM scan_results AS sr
+            ORDER BY sr.skill_id, sr.scanner_name, sr.scan_timestamp DESC, sr.id DESC
+        )
         SELECT
             skills.id,
             skills.source_url,
@@ -1152,7 +1162,7 @@ async def load_suspicious_clawhub_candidates(
                 AS dev_github_org_members,
             COUNT(scan_results.id) AS scan_count,
             MAX(scan_results.risk_score) AS max_risk_score,
-            CASE MAX({RISK_RANK_SQL})
+            CASE MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")})
                 WHEN 4 THEN 'CRITICAL'
                 WHEN 3 THEN 'HIGH'
                 WHEN 2 THEN 'MEDIUM'
@@ -1257,17 +1267,17 @@ async def load_suspicious_skills_sh_candidates(
             github_repos.stars AS repo_stars,
             github_repos.forks AS repo_forks,
             github_repos.archived AS repo_archived,
-            COUNT(scan_results.id) AS scan_count,
-            COUNT(DISTINCT scan_results.scanner_name) AS scanner_count,
+            COUNT(latest_scans.id) AS scan_count,
+            COUNT(DISTINCT latest_scans.scanner_name) AS scanner_count,
             jsonb_object_agg(
-                scan_results.scanner_name,
-                scan_results.risk_score
-            ) FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanner_scores,
+                latest_scans.scanner_name,
+                latest_scans.risk_score
+            ) FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanner_scores,
             jsonb_object_agg(
-                scan_results.scanner_name,
-                scan_results.risk_level
-            ) FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanner_risk_levels,
-            MAX(scan_results.risk_score) AS max_risk_score,
+                latest_scans.scanner_name,
+                latest_scans.risk_level
+            ) FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanner_risk_levels,
+            MAX(latest_scans.risk_score) AS max_risk_score,
             CASE MAX({RISK_RANK_SQL})
                 WHEN 4 THEN 'CRITICAL'
                 WHEN 3 THEN 'HIGH'
@@ -1275,10 +1285,10 @@ async def load_suspicious_skills_sh_candidates(
                 WHEN 1 THEN 'LOW'
                 ELSE NULL
             END AS max_risk_level,
-            ARRAY_AGG(DISTINCT scan_results.scanner_name)
-                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+            ARRAY_AGG(DISTINCT latest_scans.scanner_name)
+                FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanners
         FROM skills
-        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        LEFT JOIN latest_scans ON skills.id = latest_scans.skill_id
         LEFT JOIN github_repos ON github_repos.repo_full_name = (
             CASE
                 WHEN skills.source_url LIKE 'https://skills.sh/%'
@@ -1325,7 +1335,7 @@ async def load_suspicious_skills_sh_candidates(
             github_repos.stars,
             github_repos.forks,
             github_repos.archived
-        HAVING COUNT(scan_results.id) > 0
+        HAVING COUNT(latest_scans.id) > 0
         ORDER BY skills.id
         {limit_clause}
         """,

@@ -290,7 +290,8 @@ class TestIngestPublicApiCommand:
         mock_pool,
         tmp_path,
     ):
-        get_pool_coro, _ = mock_pool
+        get_pool_coro, conn = mock_pool
+        conn.fetchval.return_value = None
         output = tmp_path / "emerging-manifest.json"
         candidates = [
             SuspiciousSkillsShCandidate(
@@ -345,6 +346,75 @@ class TestIngestPublicApiCommand:
         assert result.exit_code == 0
         assert payload[0]["resolved_source_url"] == "https://github.com/vercel-labs/agent-browser"
         assert "Dry Run" in result.output
+
+    def test_scan_emerging_filters_recent_scans(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        output_manifests = {}
+        candidates = [
+            SuspiciousSkillsShCandidate(
+                skill_id="skills_sh:org/repo/skill-a",
+                source_url="https://github.com/org/repo",
+                developer_github="org",
+                github_owner_type="Organization",
+                dev_github_account_age_days=10,
+                dev_github_public_repos=2,
+                dev_github_contributions_last_year=1,
+                dev_github_org_members=5,
+                repo_stars=100,
+                repo_forks=4,
+                repo_archived=False,
+                scan_count=3,
+                scanner_count=3,
+                scanners=["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                scanner_scores={
+                    "skills_sh_gen": 0.9,
+                    "skills_sh_socket": 0.85,
+                    "skills_sh_snyk": 0.8,
+                },
+                scanner_risk_levels={
+                    "skills_sh_gen": "CRITICAL",
+                    "skills_sh_socket": "HIGH",
+                    "skills_sh_snyk": "HIGH",
+                },
+                max_risk_level="CRITICAL",
+                max_risk_score=0.9,
+            )
+        ]
+
+        async def capture_run_scan_for_entries(**kwargs):
+            output_manifests.update(kwargs["scanner_manifests"])
+
+        def needs_scan_side_effect(*args, **kwargs):
+            skill_id = args[1]
+            scanner_name = args[2]
+            return not (
+                skill_id == "skills_sh:org/repo/skill-a" and scanner_name == "aguara"
+            )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_suspicious_skills_sh_candidates",
+            return_value=candidates,
+        ), patch(
+            "agent_rep.db.needs_scan",
+            side_effect=needs_scan_side_effect,
+        ), patch(
+            "agent_rep.cli._run_scan_for_entries",
+            side_effect=capture_run_scan_for_entries,
+        ):
+            result = runner.invoke(
+                main,
+                [
+                    "scan-emerging",
+                    "--source",
+                    "skills_sh",
+                    "--limit",
+                    "10",
+                ],
+            )
+
+        assert result.exit_code == 0
+        assert output_manifests["aguara"] == []
+        assert len(output_manifests["snyk"]) == 1
 
 
 class TestWeek2ReportCommand:

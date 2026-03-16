@@ -1297,6 +1297,13 @@ def scan_enrich(
     "--cache-dir", type=click.Path(),
     help="Cache directory for cloned sources",
 )
+@click.option(
+    "--max-scan-age-days",
+    default=7,
+    show_default=True,
+    type=int,
+    help="Skip skills already scanned by the same scanner within this many days",
+)
 def scan_emerging(
     candidate_source: str,
     scanners: tuple[str, ...],
@@ -1308,10 +1315,12 @@ def scan_emerging(
     dry_run: bool,
     output: str | None,
     cache_dir: str | None,
+    max_scan_age_days: int,
 ) -> None:
     """Scan a ranked suspicious cohort directly, using resolved repo roots."""
 
     async def _scan_emerging():
+        from agent_rep.db import needs_scan
         from agent_rep.ingest.repository import (
             load_suspicious_clawhub_candidates,
             load_suspicious_skills_sh_candidates,
@@ -1376,10 +1385,20 @@ def scan_emerging(
                     "their source URLs could not be resolved to cloneable repos[/yellow]"
                 )
 
-            scanner_manifests = {
-                name: list(manifest_entries)
-                for name in scanner_names
-            }
+            scanner_manifests: dict[str, list[ManifestEntry]] = {}
+            async with pool.acquire() as conn:
+                for name in scanner_names:
+                    filtered_entries: list[ManifestEntry] = []
+                    for entry in manifest_entries:
+                        if await needs_scan(
+                            conn,
+                            entry.skill_id,
+                            name,
+                            max_age_days=max_scan_age_days,
+                        ):
+                            filtered_entries.append(entry)
+                    scanner_manifests[name] = filtered_entries
+
             await _run_scan_for_entries(
                 pool=pool,
                 scanner_names=scanner_names,

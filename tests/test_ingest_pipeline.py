@@ -869,11 +869,11 @@ async def test_load_suspicious_skills_sh_candidates_orders_by_risk_then_maintain
     assert candidates[0].skill_id == "skills_sh:vercel-labs/skills/find-skills"
     sql, args = conn.executed[0]
     assert "skills.registry = 'skills_sh'" in sql
-    assert "HAVING COUNT(scan_results.id) > 0" in sql
+    assert "HAVING COUNT(latest_scans.id) > 0" in sql
     assert "github_owner_type" in sql
     assert "dev_github_org_members" in sql
     assert "github_repos.stars AS repo_stars" in sql
-    assert "COUNT(DISTINCT scan_results.scanner_name) AS scanner_count" in sql
+    assert "COUNT(DISTINCT latest_scans.scanner_name) AS scanner_count" in sql
     assert "ORDER BY skills.id" in sql
     assert args == (30, 10)
 

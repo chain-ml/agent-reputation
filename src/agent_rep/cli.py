@@ -28,6 +28,8 @@ from rich.table import Table
 from agent_rep import load_environment
 from agent_rep.db import get_pool
 
+logger = logging.getLogger(__name__)
+
 console = Console()
 
 load_environment()
@@ -92,15 +94,24 @@ def _infer_mcp_servers(entry) -> list[str] | None:
     """Infer MCP server names for skills without mcp_server_refs.
 
     For ClawHub skills, the skill name IS the MCP server package name.
+    Only infers when mcp_servers is None (never checked). An explicit
+    empty list [] means "checked, no servers found" and is respected.
     """
     if entry.mcp_servers:
         return entry.mcp_servers
-    # ClawHub is an MCP registry — skill name maps to npm package
+    # [] means explicitly no servers — don't infer
+    if entry.mcp_servers is not None:
+        return None
+    # ClawHub is an MCP registry — skill name maps to npm package (best-effort)
     if entry.skill_id.startswith("clawhub:"):
         # Extract name from "clawhub:name@version"
         name_part = entry.skill_id.split(":", 1)[1]
         name = name_part.split("@")[0] if "@" in name_part else name_part
         if name:
+            logger.info(
+                "Inferring MCP server name '%s' from ClawHub skill ID %s",
+                name, entry.skill_id,
+            )
             return [name]
     return None
 

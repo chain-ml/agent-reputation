@@ -55,6 +55,24 @@ class TestInferMcpServers:
         )
         assert _infer_mcp_servers(entry) is None
 
+    def test_respects_empty_list_as_no_servers(self):
+        """Empty [] means 'checked, no servers found' — do not infer."""
+        entry = FakeEntry(
+            skill_id="clawhub:ai-agent-helper@1.0.0",
+            source_url="https://clawhub.ai/skills/ai-agent-helper",
+            mcp_servers=[],
+        )
+        assert _infer_mcp_servers(entry) is None
+
+    def test_none_means_never_checked(self):
+        """None means 'never checked' — inference is allowed."""
+        entry = FakeEntry(
+            skill_id="clawhub:ai-agent-helper@1.0.0",
+            source_url="https://clawhub.ai/skills/ai-agent-helper",
+            mcp_servers=None,
+        )
+        assert _infer_mcp_servers(entry) == ["ai-agent-helper"]
+
 
 class TestMetadataOnlyScanners:
     """Verify metadata-only scanner set is correct."""

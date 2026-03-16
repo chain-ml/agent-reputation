@@ -75,3 +75,20 @@ class TestBuildManifest:
         assert call_kwargs.kwargs["max_age_days"] == 14
         assert call_kwargs.kwargs["limit"] == 10
         assert call_kwargs.kwargs["registry"] == "clawhub"
+
+    @pytest.mark.asyncio
+    async def test_empty_mcp_refs_preserved_as_empty_list(self, mock_pool):
+        """Empty [] from DB should stay [] (not collapse to None)."""
+        pool, conn = mock_pool
+        rows = [
+            {
+                "id": "clawhub:no-servers@1.0",
+                "source_url": "https://clawhub.ai/skills/no-servers",
+                "mcp_server_refs": [],
+            },
+        ]
+
+        with patch("agent_rep.scanners.manifest.query_scannable_skills", return_value=rows):
+            entries = await build_manifest(pool, "mcphound")
+
+        assert entries[0].mcp_servers == []

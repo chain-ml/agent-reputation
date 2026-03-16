@@ -1123,7 +1123,7 @@ async def load_suspicious_clawhub_candidates(
     known_github_only: bool = False,
 ) -> list[SuspiciousClawHubCandidate]:
     """Load suspicious candidates from the current ClawHub ingest cohort."""
-    having_clause = "HAVING COUNT(scan_results.id) > 0" if require_scans else ""
+    having_clause = "HAVING COUNT(latest_scans.id) > 0" if require_scans else ""
     known_github_clause = ""
     if known_github_only:
         known_github_clause = """
@@ -1160,8 +1160,8 @@ async def load_suspicious_clawhub_candidates(
             popularity.stars AS popularity_stars,
             NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int
                 AS dev_github_org_members,
-            COUNT(scan_results.id) AS scan_count,
-            MAX(scan_results.risk_score) AS max_risk_score,
+            COUNT(latest_scans.id) AS scan_count,
+            MAX(latest_scans.risk_score) AS max_risk_score,
             CASE MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")})
                 WHEN 4 THEN 'CRITICAL'
                 WHEN 3 THEN 'HIGH'
@@ -1169,10 +1169,10 @@ async def load_suspicious_clawhub_candidates(
                 WHEN 1 THEN 'LOW'
                 ELSE NULL
             END AS max_risk_level,
-            ARRAY_AGG(DISTINCT scan_results.scanner_name)
-                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+            ARRAY_AGG(DISTINCT latest_scans.scanner_name)
+                FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanners
         FROM skills
-        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        LEFT JOIN latest_scans ON skills.id = latest_scans.skill_id
         LEFT JOIN skill_popularity_metrics AS popularity
             ON popularity.skill_id = skills.id
            AND popularity.source_id = 'clawhub_metadata'
@@ -1215,9 +1215,9 @@ async def load_suspicious_clawhub_candidates(
             COALESCE(skills.dev_github_account_age_days, 999999) ASC,
             COALESCE(skills.dev_github_public_repos, 999999) ASC,
             COALESCE(skills.dev_github_contributions_last_year, 999999) ASC,
-            MAX({RISK_RANK_SQL}) DESC,
-            MAX(scan_results.risk_score) DESC NULLS LAST,
-            COUNT(scan_results.id) DESC,
+            MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")}) DESC,
+            MAX(latest_scans.risk_score) DESC NULLS LAST,
+            COUNT(latest_scans.id) DESC,
             skills.id
         LIMIT $2
         """,
@@ -1254,6 +1254,16 @@ async def load_suspicious_skills_sh_candidates(
 
     rows = await conn.fetch(
         f"""
+        WITH latest_scans AS (
+            SELECT DISTINCT ON (sr.skill_id, sr.scanner_name)
+                sr.skill_id,
+                sr.scanner_name,
+                sr.risk_score,
+                sr.risk_level,
+                sr.id
+            FROM scan_results AS sr
+            ORDER BY sr.skill_id, sr.scanner_name, sr.scan_timestamp DESC, sr.id DESC
+        )
         SELECT
             skills.id,
             skills.source_url,
@@ -1278,7 +1288,7 @@ async def load_suspicious_skills_sh_candidates(
                 latest_scans.risk_level
             ) FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanner_risk_levels,
             MAX(latest_scans.risk_score) AS max_risk_score,
-            CASE MAX({RISK_RANK_SQL})
+            CASE MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")})
                 WHEN 4 THEN 'CRITICAL'
                 WHEN 3 THEN 'HIGH'
                 WHEN 2 THEN 'MEDIUM'

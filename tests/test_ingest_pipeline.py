@@ -758,9 +758,11 @@ async def test_load_suspicious_clawhub_candidates_orders_young_accounts() -> Non
     assert candidates[0].skill_id == "clawhub:bad@1.0.0"
     sql, args = conn.executed[0]
     assert "skills.registry = 'clawhub'" in sql
+    assert "WITH latest_scans AS (" in sql
     assert "skill_popularity_metrics AS popularity" in sql
     assert "popularity.installs_current" in sql
-    assert "HAVING COUNT(scan_results.id) > 0" in sql
+    assert "HAVING COUNT(latest_scans.id) > 0" in sql
+    assert "MAX(latest_scans.risk_score) DESC NULLS LAST" in sql
     assert "AND skills.dev_profile_raw IS NOT NULL" not in sql
     assert sql.index("COALESCE(popularity.installs_current, 0) DESC") < sql.index(
         "COALESCE(skills.dev_github_account_age_days, 999999) ASC"
@@ -795,7 +797,7 @@ async def test_load_suspicious_clawhub_candidates_default_allows_no_scans() -> N
 
     assert candidates[0].skill_id == "clawhub:young@1.0.0"
     sql, _ = conn.executed[0]
-    assert "HAVING COUNT(scan_results.id) > 0" not in sql
+    assert "HAVING COUNT(latest_scans.id) > 0" not in sql
 
 
 @pytest.mark.asyncio
@@ -868,12 +870,14 @@ async def test_load_suspicious_skills_sh_candidates_orders_by_risk_then_maintain
 
     assert candidates[0].skill_id == "skills_sh:vercel-labs/skills/find-skills"
     sql, args = conn.executed[0]
+    assert "WITH latest_scans AS (" in sql
     assert "skills.registry = 'skills_sh'" in sql
     assert "HAVING COUNT(latest_scans.id) > 0" in sql
     assert "github_owner_type" in sql
     assert "dev_github_org_members" in sql
     assert "github_repos.stars AS repo_stars" in sql
     assert "COUNT(DISTINCT latest_scans.scanner_name) AS scanner_count" in sql
+    assert "CASE MAX(" in sql and "latest_scans.risk_level" in sql
     assert "ORDER BY skills.id" in sql
     assert args == (30, 10)
 

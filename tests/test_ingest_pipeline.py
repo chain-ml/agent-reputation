@@ -758,9 +758,11 @@ async def test_load_suspicious_clawhub_candidates_orders_young_accounts() -> Non
     assert candidates[0].skill_id == "clawhub:bad@1.0.0"
     sql, args = conn.executed[0]
     assert "skills.registry = 'clawhub'" in sql
+    assert "WITH latest_scans AS (" in sql
     assert "skill_popularity_metrics AS popularity" in sql
     assert "popularity.installs_current" in sql
-    assert "HAVING COUNT(scan_results.id) > 0" in sql
+    assert "HAVING COUNT(latest_scans.id) > 0" in sql
+    assert "MAX(latest_scans.risk_score) DESC NULLS LAST" in sql
     assert "AND skills.dev_profile_raw IS NOT NULL" not in sql
     assert sql.index("COALESCE(popularity.installs_current, 0) DESC") < sql.index(
         "COALESCE(skills.dev_github_account_age_days, 999999) ASC"
@@ -795,7 +797,7 @@ async def test_load_suspicious_clawhub_candidates_default_allows_no_scans() -> N
 
     assert candidates[0].skill_id == "clawhub:young@1.0.0"
     sql, _ = conn.executed[0]
-    assert "HAVING COUNT(scan_results.id) > 0" not in sql
+    assert "HAVING COUNT(latest_scans.id) > 0" not in sql
 
 
 @pytest.mark.asyncio
@@ -868,12 +870,14 @@ async def test_load_suspicious_skills_sh_candidates_orders_by_risk_then_maintain
 
     assert candidates[0].skill_id == "skills_sh:vercel-labs/skills/find-skills"
     sql, args = conn.executed[0]
+    assert "WITH latest_scans AS (" in sql
     assert "skills.registry = 'skills_sh'" in sql
-    assert "HAVING COUNT(scan_results.id) > 0" in sql
+    assert "HAVING COUNT(latest_scans.id) > 0" in sql
     assert "github_owner_type" in sql
     assert "dev_github_org_members" in sql
     assert "github_repos.stars AS repo_stars" in sql
-    assert "COUNT(DISTINCT scan_results.scanner_name) AS scanner_count" in sql
+    assert "COUNT(DISTINCT latest_scans.scanner_name) AS scanner_count" in sql
+    assert "CASE MAX(" in sql and "latest_scans.risk_level" in sql
     assert "ORDER BY skills.id" in sql
     assert args == (30, 10)
 
@@ -897,6 +901,16 @@ async def test_build_skills_sh_signal_report_marks_combined_only_items() -> None
                 "scan_count": 3,
                 "scanner_count": 3,
                 "scanners": ["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                "scanner_scores": {
+                    "skills_sh_gen": 0.8,
+                    "skills_sh_socket": 0.82,
+                    "skills_sh_snyk": 0.85,
+                },
+                "scanner_risk_levels": {
+                    "skills_sh_gen": "HIGH",
+                    "skills_sh_socket": "HIGH",
+                    "skills_sh_snyk": "HIGH",
+                },
                 "max_risk_level": "HIGH",
                 "max_risk_score": 0.85,
             },
@@ -915,6 +929,16 @@ async def test_build_skills_sh_signal_report_marks_combined_only_items() -> None
                 "scan_count": 3,
                 "scanner_count": 3,
                 "scanners": ["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                "scanner_scores": {
+                    "skills_sh_gen": 1.0,
+                    "skills_sh_socket": 1.0,
+                    "skills_sh_snyk": 1.0,
+                },
+                "scanner_risk_levels": {
+                    "skills_sh_gen": "CRITICAL",
+                    "skills_sh_socket": "CRITICAL",
+                    "skills_sh_snyk": "CRITICAL",
+                },
                 "max_risk_level": "CRITICAL",
                 "max_risk_score": 1.0,
             },
@@ -933,6 +957,8 @@ async def test_build_skills_sh_signal_report_marks_combined_only_items() -> None
                 "scan_count": 1,
                 "scanner_count": 1,
                 "scanners": ["skills_sh_snyk"],
+                "scanner_scores": {"skills_sh_snyk": 0.2},
+                "scanner_risk_levels": {"skills_sh_snyk": "LOW"},
                 "max_risk_level": "LOW",
                 "max_risk_score": 0.2,
             },
@@ -942,8 +968,13 @@ async def test_build_skills_sh_signal_report_marks_combined_only_items() -> None
     report = await build_skills_sh_signal_report(conn, top_n=1)
 
     assert report.combined_only_count == 1
+    assert report.aggregated_unique_count == 1
+    assert report.disagreement_count == 0
     assert report.rows[0].skill_id == "skills_sh:weak/consensus/skill"
     assert report.rows[0].requires_combined_signals is True
+    assert report.rows[0].single_source_hits == []
+    assert report.rows[0].could_single_source_find is False
+    assert report.rows[0].scanner_disagreement is False
 
 
 @pytest.mark.asyncio

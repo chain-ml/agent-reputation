@@ -20,6 +20,12 @@ from agent_rep.ingest.github_repos import GitHubRepoMetadata, extract_github_rep
 from agent_rep.ingest.pipeline import PublicSourceBatch
 from agent_rep.models import Finding, RiskLayer, ScanResult, Severity
 
+SINGLE_SOURCE_SCANNERS = (
+    "skills_sh_gen",
+    "skills_sh_socket",
+    "skills_sh_snyk",
+)
+
 
 @dataclass(frozen=True)
 class PersistedBatchCounts:
@@ -132,6 +138,8 @@ class SuspiciousSkillsShCandidate:
     scan_count: int
     scanner_count: int
     scanners: list[str]
+    scanner_scores: dict[str, float]
+    scanner_risk_levels: dict[str, str | None]
     max_risk_level: str | None
     max_risk_score: float | None
 
@@ -156,6 +164,9 @@ class SkillsShSignalReportRow:
     scanner_only_rank: int
     provenance_only_rank: int
     requires_combined_signals: bool
+    single_source_hits: list[str]
+    could_single_source_find: bool
+    scanner_disagreement: bool
 
 
 @dataclass(frozen=True)
@@ -166,6 +177,12 @@ class SkillsShSignalReport:
     total_candidates: int
     combined_only_count: int
     combined_only_share: float
+    aggregated_unique_count: int
+    aggregated_unique_share: float
+    disagreement_count: int
+    disagreement_share: float
+    single_source_top_counts: dict[str, int]
+    single_source_overlap_counts: dict[str, int]
     rows: list[SkillsShSignalReportRow]
 
 
@@ -690,6 +707,20 @@ def _scanner_sort_key(candidate: SuspiciousSkillsShCandidate) -> tuple[Any, ...]
     )
 
 
+def _single_source_sort_key(
+    candidate: SuspiciousSkillsShCandidate,
+    scanner_name: str,
+) -> tuple[Any, ...]:
+    scanner_score = candidate.scanner_scores.get(scanner_name)
+    scanner_risk_level = candidate.scanner_risk_levels.get(scanner_name)
+    return (
+        0 if scanner_name in candidate.scanners else 1,
+        -_risk_rank(scanner_risk_level),
+        -(scanner_score if scanner_score is not None else -1.0),
+        candidate.skill_id,
+    )
+
+
 def _combined_sort_key(candidate: SuspiciousSkillsShCandidate) -> tuple[Any, ...]:
     return (
         _provenance_bucket(candidate),
@@ -1076,6 +1107,8 @@ def _row_to_suspicious_skills_sh_candidate(
         scan_count=row.get("scan_count") or 0,
         scanner_count=row.get("scanner_count") or 0,
         scanners=list(row.get("scanners") or []),
+        scanner_scores=dict(row.get("scanner_scores") or {}),
+        scanner_risk_levels=dict(row.get("scanner_risk_levels") or {}),
         max_risk_level=row.get("max_risk_level"),
         max_risk_score=row.get("max_risk_score"),
     )
@@ -1090,7 +1123,7 @@ async def load_suspicious_clawhub_candidates(
     known_github_only: bool = False,
 ) -> list[SuspiciousClawHubCandidate]:
     """Load suspicious candidates from the current ClawHub ingest cohort."""
-    having_clause = "HAVING COUNT(scan_results.id) > 0" if require_scans else ""
+    having_clause = "HAVING COUNT(latest_scans.id) > 0" if require_scans else ""
     known_github_clause = ""
     if known_github_only:
         known_github_clause = """
@@ -1103,6 +1136,16 @@ async def load_suspicious_clawhub_candidates(
         """
     rows = await conn.fetch(
         f"""
+        WITH latest_scans AS (
+            SELECT DISTINCT ON (sr.skill_id, sr.scanner_name)
+                sr.skill_id,
+                sr.scanner_name,
+                sr.risk_score,
+                sr.risk_level,
+                sr.id
+            FROM scan_results AS sr
+            ORDER BY sr.skill_id, sr.scanner_name, sr.scan_timestamp DESC, sr.id DESC
+        )
         SELECT
             skills.id,
             skills.source_url,
@@ -1117,19 +1160,19 @@ async def load_suspicious_clawhub_candidates(
             popularity.stars AS popularity_stars,
             NULLIF(skills.dev_profile_raw ->> 'github_org_members', '')::int
                 AS dev_github_org_members,
-            COUNT(scan_results.id) AS scan_count,
-            MAX(scan_results.risk_score) AS max_risk_score,
-            CASE MAX({RISK_RANK_SQL})
+            COUNT(latest_scans.id) AS scan_count,
+            MAX(latest_scans.risk_score) AS max_risk_score,
+            CASE MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")})
                 WHEN 4 THEN 'CRITICAL'
                 WHEN 3 THEN 'HIGH'
                 WHEN 2 THEN 'MEDIUM'
                 WHEN 1 THEN 'LOW'
                 ELSE NULL
             END AS max_risk_level,
-            ARRAY_AGG(DISTINCT scan_results.scanner_name)
-                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+            ARRAY_AGG(DISTINCT latest_scans.scanner_name)
+                FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanners
         FROM skills
-        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        LEFT JOIN latest_scans ON skills.id = latest_scans.skill_id
         LEFT JOIN skill_popularity_metrics AS popularity
             ON popularity.skill_id = skills.id
            AND popularity.source_id = 'clawhub_metadata'
@@ -1172,9 +1215,9 @@ async def load_suspicious_clawhub_candidates(
             COALESCE(skills.dev_github_account_age_days, 999999) ASC,
             COALESCE(skills.dev_github_public_repos, 999999) ASC,
             COALESCE(skills.dev_github_contributions_last_year, 999999) ASC,
-            MAX({RISK_RANK_SQL}) DESC,
-            MAX(scan_results.risk_score) DESC NULLS LAST,
-            COUNT(scan_results.id) DESC,
+            MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")}) DESC,
+            MAX(latest_scans.risk_score) DESC NULLS LAST,
+            COUNT(latest_scans.id) DESC,
             skills.id
         LIMIT $2
         """,
@@ -1211,6 +1254,16 @@ async def load_suspicious_skills_sh_candidates(
 
     rows = await conn.fetch(
         f"""
+        WITH latest_scans AS (
+            SELECT DISTINCT ON (sr.skill_id, sr.scanner_name)
+                sr.skill_id,
+                sr.scanner_name,
+                sr.risk_score,
+                sr.risk_level,
+                sr.id
+            FROM scan_results AS sr
+            ORDER BY sr.skill_id, sr.scanner_name, sr.scan_timestamp DESC, sr.id DESC
+        )
         SELECT
             skills.id,
             skills.source_url,
@@ -1224,20 +1277,28 @@ async def load_suspicious_skills_sh_candidates(
             github_repos.stars AS repo_stars,
             github_repos.forks AS repo_forks,
             github_repos.archived AS repo_archived,
-            COUNT(scan_results.id) AS scan_count,
-            COUNT(DISTINCT scan_results.scanner_name) AS scanner_count,
-            MAX(scan_results.risk_score) AS max_risk_score,
-            CASE MAX({RISK_RANK_SQL})
+            COUNT(latest_scans.id) AS scan_count,
+            COUNT(DISTINCT latest_scans.scanner_name) AS scanner_count,
+            jsonb_object_agg(
+                latest_scans.scanner_name,
+                latest_scans.risk_score
+            ) FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanner_scores,
+            jsonb_object_agg(
+                latest_scans.scanner_name,
+                latest_scans.risk_level
+            ) FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanner_risk_levels,
+            MAX(latest_scans.risk_score) AS max_risk_score,
+            CASE MAX({RISK_RANK_SQL.replace("scan_results", "latest_scans")})
                 WHEN 4 THEN 'CRITICAL'
                 WHEN 3 THEN 'HIGH'
                 WHEN 2 THEN 'MEDIUM'
                 WHEN 1 THEN 'LOW'
                 ELSE NULL
             END AS max_risk_level,
-            ARRAY_AGG(DISTINCT scan_results.scanner_name)
-                FILTER (WHERE scan_results.scanner_name IS NOT NULL) AS scanners
+            ARRAY_AGG(DISTINCT latest_scans.scanner_name)
+                FILTER (WHERE latest_scans.scanner_name IS NOT NULL) AS scanners
         FROM skills
-        LEFT JOIN scan_results ON skills.id = scan_results.skill_id
+        LEFT JOIN latest_scans ON skills.id = latest_scans.skill_id
         LEFT JOIN github_repos ON github_repos.repo_full_name = (
             CASE
                 WHEN skills.source_url LIKE 'https://skills.sh/%'
@@ -1284,7 +1345,7 @@ async def load_suspicious_skills_sh_candidates(
             github_repos.stars,
             github_repos.forks,
             github_repos.archived
-        HAVING COUNT(scan_results.id) > 0
+        HAVING COUNT(latest_scans.id) > 0
         ORDER BY skills.id
         {limit_clause}
         """,
@@ -1309,6 +1370,13 @@ async def build_skills_sh_signal_report(
     combined = sorted(candidates, key=_combined_sort_key)
     scanner_only = sorted(candidates, key=_scanner_sort_key)
     provenance_only = sorted(candidates, key=_provenance_sort_key)
+    single_source_rankings = {
+        scanner_name: sorted(
+            candidates,
+            key=lambda candidate, name=scanner_name: _single_source_sort_key(candidate, name),
+        )
+        for scanner_name in SINGLE_SOURCE_SCANNERS
+    }
 
     scanner_ranks = {
         candidate.skill_id: index
@@ -1318,15 +1386,41 @@ async def build_skills_sh_signal_report(
         candidate.skill_id: index
         for index, candidate in enumerate(provenance_only, start=1)
     }
+    single_source_rank_sets = {
+        scanner_name: {
+            candidate.skill_id
+            for candidate in ranking[:top_n]
+            if scanner_name in candidate.scanners
+        }
+        for scanner_name, ranking in single_source_rankings.items()
+    }
 
     rows: list[SkillsShSignalReportRow] = []
     combined_only_count = 0
+    aggregated_unique_count = 0
+    disagreement_count = 0
     for combined_rank, candidate in enumerate(combined[:top_n], start=1):
         scanner_rank = scanner_ranks[candidate.skill_id]
         provenance_rank = provenance_ranks[candidate.skill_id]
         requires_combined = scanner_rank > top_n and provenance_rank > top_n
+        single_source_hits = [
+            scanner_name
+            for scanner_name, top_ids in single_source_rank_sets.items()
+            if candidate.skill_id in top_ids
+        ]
+        could_single_source_find = bool(single_source_hits)
+        source_scanner_count = sum(
+            1
+            for scanner_name in SINGLE_SOURCE_SCANNERS
+            if scanner_name in candidate.scanners
+        )
+        scanner_disagreement = 0 < source_scanner_count < len(SINGLE_SOURCE_SCANNERS)
         if requires_combined:
             combined_only_count += 1
+        if not could_single_source_find:
+            aggregated_unique_count += 1
+        if scanner_disagreement:
+            disagreement_count += 1
         rows.append(
             SkillsShSignalReportRow(
                 skill_id=candidate.skill_id,
@@ -1345,18 +1439,35 @@ async def build_skills_sh_signal_report(
                 scanner_only_rank=scanner_rank,
                 provenance_only_rank=provenance_rank,
                 requires_combined_signals=requires_combined,
+                single_source_hits=single_source_hits,
+                could_single_source_find=could_single_source_find,
+                scanner_disagreement=scanner_disagreement,
             )
         )
 
     top_count = len(rows)
-    combined_only_share = (
-        combined_only_count / top_count if top_count else 0.0
-    )
+    combined_only_share = combined_only_count / top_count if top_count else 0.0
+    aggregated_unique_share = aggregated_unique_count / top_count if top_count else 0.0
+    disagreement_share = disagreement_count / top_count if top_count else 0.0
     return SkillsShSignalReport(
         top_n=top_n,
         total_candidates=len(candidates),
         combined_only_count=combined_only_count,
         combined_only_share=combined_only_share,
+        aggregated_unique_count=aggregated_unique_count,
+        aggregated_unique_share=aggregated_unique_share,
+        disagreement_count=disagreement_count,
+        disagreement_share=disagreement_share,
+        single_source_top_counts={
+            scanner_name: len(top_ids)
+            for scanner_name, top_ids in single_source_rank_sets.items()
+        },
+        single_source_overlap_counts={
+            scanner_name: sum(
+                1 for row in rows if row.skill_id in single_source_rank_sets[scanner_name]
+            )
+            for scanner_name in SINGLE_SOURCE_SCANNERS
+        },
         rows=rows,
     )
 

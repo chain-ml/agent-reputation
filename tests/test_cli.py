@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from agent_rep.analysis.experiment import Week2ExperimentReport
 from agent_rep.analysis.metrics import BinaryMetrics
-from agent_rep.cli import main
+from agent_rep.cli import _normalize_git_source_url, main
 from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
 from agent_rep.ingest.repository import (
     HoldoutCandidate,
@@ -119,6 +119,17 @@ class TestSourcesCommand:
 
         assert result.exit_code == 0
         assert "skills_sh" in result.output
+
+
+def test_normalize_git_source_url_handles_repo_subpaths() -> None:
+    assert (
+        _normalize_git_source_url("https://github.com/octocat/hello-world/tree/main/skills/foo")
+        == "https://github.com/octocat/hello-world"
+    )
+    assert (
+        _normalize_git_source_url("https://skills.sh/vercel-labs/agent-browser/agent-browser")
+        == "https://github.com/vercel-labs/agent-browser"
+    )
 
 
 class TestExportCommand:
@@ -272,6 +283,138 @@ class TestIngestPublicApiCommand:
 
         assert result.exit_code == 0
         assert "18/25 cached" in result.output
+
+    def test_scan_emerging_dry_run_resolves_skills_sh_sources(
+        self,
+        runner,
+        mock_pool,
+        tmp_path,
+    ):
+        get_pool_coro, conn = mock_pool
+        conn.fetchval.return_value = None
+        output = tmp_path / "emerging-manifest.json"
+        candidates = [
+            SuspiciousSkillsShCandidate(
+                skill_id="skills_sh:vercel-labs/agent-browser/agent-browser",
+                source_url="https://skills.sh/vercel-labs/agent-browser/agent-browser",
+                developer_github="vercel-labs",
+                github_owner_type="Organization",
+                dev_github_account_age_days=1000,
+                dev_github_public_repos=100,
+                dev_github_contributions_last_year=None,
+                dev_github_org_members=10,
+                repo_stars=123,
+                repo_forks=4,
+                repo_archived=False,
+                scan_count=3,
+                scanner_count=3,
+                scanners=["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                scanner_scores={
+                    "skills_sh_gen": 0.98,
+                    "skills_sh_socket": 0.97,
+                    "skills_sh_snyk": 0.96,
+                },
+                scanner_risk_levels={
+                    "skills_sh_gen": "CRITICAL",
+                    "skills_sh_socket": "CRITICAL",
+                    "skills_sh_snyk": "CRITICAL",
+                },
+                max_risk_level="CRITICAL",
+                max_risk_score=0.98,
+            )
+        ]
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_suspicious_skills_sh_candidates",
+            return_value=candidates,
+        ):
+            result = runner.invoke(
+                main,
+                [
+                    "scan-emerging",
+                    "--source",
+                    "skills_sh",
+                    "--dry-run",
+                    "--limit",
+                    "10",
+                    "--output",
+                    str(output),
+                ],
+            )
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert payload[0]["resolved_source_url"] == "https://github.com/vercel-labs/agent-browser"
+        assert "Dry Run" in result.output
+
+    def test_scan_emerging_filters_recent_scans(self, runner, mock_pool):
+        get_pool_coro, conn = mock_pool
+        output_manifests = {}
+        candidates = [
+            SuspiciousSkillsShCandidate(
+                skill_id="skills_sh:org/repo/skill-a",
+                source_url="https://github.com/org/repo",
+                developer_github="org",
+                github_owner_type="Organization",
+                dev_github_account_age_days=10,
+                dev_github_public_repos=2,
+                dev_github_contributions_last_year=1,
+                dev_github_org_members=5,
+                repo_stars=100,
+                repo_forks=4,
+                repo_archived=False,
+                scan_count=3,
+                scanner_count=3,
+                scanners=["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                scanner_scores={
+                    "skills_sh_gen": 0.9,
+                    "skills_sh_socket": 0.85,
+                    "skills_sh_snyk": 0.8,
+                },
+                scanner_risk_levels={
+                    "skills_sh_gen": "CRITICAL",
+                    "skills_sh_socket": "HIGH",
+                    "skills_sh_snyk": "HIGH",
+                },
+                max_risk_level="CRITICAL",
+                max_risk_score=0.9,
+            )
+        ]
+
+        async def capture_run_scan_for_entries(**kwargs):
+            output_manifests.update(kwargs["scanner_manifests"])
+
+        def needs_scan_side_effect(*args, **kwargs):
+            skill_id = args[1]
+            scanner_name = args[2]
+            return not (
+                skill_id == "skills_sh:org/repo/skill-a" and scanner_name == "aguara"
+            )
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_suspicious_skills_sh_candidates",
+            return_value=candidates,
+        ), patch(
+            "agent_rep.db.needs_scan",
+            side_effect=needs_scan_side_effect,
+        ), patch(
+            "agent_rep.cli._run_scan_for_entries",
+            side_effect=capture_run_scan_for_entries,
+        ):
+            result = runner.invoke(
+                main,
+                [
+                    "scan-emerging",
+                    "--source",
+                    "skills_sh",
+                    "--limit",
+                    "10",
+                ],
+            )
+
+        assert result.exit_code == 0
+        assert output_manifests["aguara"] == []
+        assert len(output_manifests["snyk"]) == 1
 
 
 class TestWeek2ReportCommand:
@@ -574,6 +717,16 @@ class TestHoldoutCommands:
                 scan_count=3,
                 scanner_count=3,
                 scanners=["skills_sh_gen", "skills_sh_socket", "skills_sh_snyk"],
+                scanner_scores={
+                    "skills_sh_gen": 0.98,
+                    "skills_sh_socket": 0.97,
+                    "skills_sh_snyk": 0.96,
+                },
+                scanner_risk_levels={
+                    "skills_sh_gen": "CRITICAL",
+                    "skills_sh_socket": "CRITICAL",
+                    "skills_sh_snyk": "CRITICAL",
+                },
                 max_risk_level="CRITICAL",
                 max_risk_score=0.98,
             )
@@ -608,6 +761,20 @@ class TestHoldoutCommands:
             total_candidates=120,
             combined_only_count=16,
             combined_only_share=0.64,
+            aggregated_unique_count=11,
+            aggregated_unique_share=0.44,
+            disagreement_count=7,
+            disagreement_share=0.28,
+            single_source_top_counts={
+                "skills_sh_gen": 25,
+                "skills_sh_socket": 25,
+                "skills_sh_snyk": 25,
+            },
+            single_source_overlap_counts={
+                "skills_sh_gen": 8,
+                "skills_sh_socket": 6,
+                "skills_sh_snyk": 5,
+            },
             rows=[
                 SkillsShSignalReportRow(
                     skill_id="skills_sh:org/repo/skill-a",
@@ -626,6 +793,9 @@ class TestHoldoutCommands:
                     scanner_only_rank=40,
                     provenance_only_rank=35,
                     requires_combined_signals=True,
+                    single_source_hits=["skills_sh_gen"],
+                    could_single_source_find=True,
+                    scanner_disagreement=True,
                 )
             ],
         )
@@ -648,8 +818,13 @@ class TestHoldoutCommands:
         payload = json.loads(output.read_text())
         assert result.exit_code == 0
         assert payload["combined_only_count"] == 16
+        assert payload["aggregated_unique_count"] == 11
+        assert payload["disagreement_count"] == 7
         assert payload["rows"][0]["requires_combined_signals"] is True
+        assert payload["rows"][0]["single_source_hits"] == ["skills_sh_gen"]
         assert "64%" in result.output
+        assert "44%" in result.output
+        assert "28%" in result.output
 
 
 class TestStatsCommand:

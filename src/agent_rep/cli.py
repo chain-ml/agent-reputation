@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -26,6 +27,8 @@ from rich.table import Table
 
 from agent_rep import load_environment
 from agent_rep.db import get_pool
+
+logger = logging.getLogger(__name__)
 
 console = Console()
 
@@ -81,6 +84,36 @@ def _get_scanner(name: str):
             f"Unknown scanner: {name}. Available: {', '.join(scanners)}"
         )
     return cls()
+
+
+# Scanners that can run from metadata alone (no source code clone needed)
+_METADATA_ONLY_SCANNERS = {"mcphound"}
+
+
+def _infer_mcp_servers(entry) -> list[str] | None:
+    """Infer MCP server names for skills without mcp_server_refs.
+
+    For ClawHub skills, the skill name IS the MCP server package name.
+    Only infers when mcp_servers is None (never checked). An explicit
+    empty list [] means "checked, no servers found" and is respected.
+    """
+    if entry.mcp_servers:
+        return entry.mcp_servers
+    # [] means explicitly no servers — don't infer
+    if entry.mcp_servers is not None:
+        return None
+    # ClawHub is an MCP registry — skill name maps to npm package (best-effort)
+    if entry.skill_id.startswith("clawhub:"):
+        # Extract name from "clawhub:name@version"
+        name_part = entry.skill_id.split(":", 1)[1]
+        name = name_part.split("@")[0] if "@" in name_part else name_part
+        if name:
+            logger.info(
+                "Inferring MCP server name '%s' from ClawHub skill ID %s",
+                name, entry.skill_id,
+            )
+            return [name]
+    return None
 
 
 def _is_git_url(url: str) -> bool:
@@ -179,36 +212,69 @@ async def _run_scan_for_entries(
         return
 
     skills_to_fetch: list[tuple[str, str]] = []
-    skipped_urls = 0
+    non_git_entries = []
     for entry in manifest_list:
         normalized_url = _normalize_git_source_url(entry.source_url)
         if normalized_url is None:
-            skipped_urls += 1
+            non_git_entries.append(entry)
             continue
         skills_to_fetch.append((entry.skill_id, normalized_url))
 
-    if skipped_urls:
+    has_metadata_scanners = any(s in _METADATA_ONLY_SCANNERS for s in scanner_names)
+
+    # Try to resolve non-git URLs (e.g. ClawHub → npm → GitHub)
+    if non_git_entries:
+        from agent_rep.scanners.url_resolver import resolve_source_urls
+
         console.print(
-            f"[yellow]Skipping {skipped_urls} skill(s) with non-git source URLs[/yellow]"
+            f"Resolving {len(non_git_entries)} non-git URL(s) via npm registry..."
         )
-    console.print(f"Fetching {len(skills_to_fetch)} source repos...")
+        resolved = await resolve_source_urls(
+            non_git_entries, max_parallel=parallel
+        )
+        if resolved:
+            console.print(
+                f"Resolved [green]{len(resolved)}[/green] / "
+                f"{len(non_git_entries)} to git URLs"
+            )
+            for entry in non_git_entries:
+                if entry.skill_id in resolved:
+                    skills_to_fetch.append(
+                        (entry.skill_id, resolved[entry.skill_id])
+                    )
 
-    fetched = await fetch_batch(
-        skills_to_fetch,
-        cache_dir=cache_dir,
-        max_parallel=parallel,
-    )
-    console.print(
-        f"Fetched [green]{len(fetched)}[/green] / {len(skills_to_fetch)} repos"
-    )
+        still_unresolved = len(non_git_entries) - len(resolved)
+        if still_unresolved:
+            if has_metadata_scanners:
+                console.print(
+                    f"[yellow]{still_unresolved} skill(s) still have non-git "
+                    f"URLs — metadata-only scanners will process them[/yellow]"
+                )
+            else:
+                console.print(
+                    f"[yellow]Skipping {still_unresolved} skill(s) with "
+                    f"unresolvable source URLs[/yellow]"
+                )
 
-    if not fetched:
+    fetched_map: dict[str, object] = {}
+    fetched_list: list = []
+    if skills_to_fetch:
+        console.print(f"Fetching {len(skills_to_fetch)} source repos...")
+        fetched_list = await fetch_batch(
+            skills_to_fetch,
+            cache_dir=cache_dir,
+            max_parallel=parallel,
+        )
+        console.print(
+            f"Fetched [green]{len(fetched_list)}[/green] / {len(skills_to_fetch)} repos"
+        )
+        fetched_map = {fs.skill_id: fs for fs in fetched_list}
+
+    if not fetched_map and not has_metadata_scanners:
         console.print("[red]No sources fetched successfully.[/red]")
         return
 
-    fetched_map = {fetched_skill.skill_id: fetched_skill for fetched_skill in fetched}
-
-    for fetched_skill in fetched:
+    for fetched_skill in fetched_list:
         meta = parse_skill_md(fetched_skill.local_path)
         if meta and meta.mcp_servers:
             async with pool.acquire() as conn:
@@ -233,19 +299,34 @@ async def _run_scan_for_entries(
         staging_dirs: list[Path] = []
 
         for entry in per_scanner_entries:
-            if entry.skill_id not in fetched_map:
-                continue
-            fetched_skill = fetched_map[entry.skill_id]
-
-            input_path = await prepare_for_scanner(
-                scanner_name,
-                fetched_skill.local_path,
-                entry.skill_id,
-                mcp_servers=entry.mcp_servers,
-            )
-            scanner_manifest.append((entry.skill_id, input_path))
-            if input_path != fetched_skill.local_path:
-                staging_dirs.append(input_path)
+            if entry.skill_id in fetched_map:
+                # Source-code path: use fetched repo
+                fetched_skill = fetched_map[entry.skill_id]
+                input_path = await prepare_for_scanner(
+                    scanner_name,
+                    fetched_skill.local_path,
+                    entry.skill_id,
+                    mcp_servers=entry.mcp_servers,
+                )
+                scanner_manifest.append((entry.skill_id, input_path))
+                if input_path != fetched_skill.local_path:
+                    staging_dirs.append(input_path)
+            elif scanner_name in _METADATA_ONLY_SCANNERS:
+                # Metadata-only path: no source clone needed
+                servers = _infer_mcp_servers(entry)
+                if not servers:
+                    continue
+                placeholder = Path(tempfile.mkdtemp(prefix="scanner-metadata-"))
+                input_path = await prepare_for_scanner(
+                    scanner_name,
+                    placeholder,
+                    entry.skill_id,
+                    mcp_servers=servers,
+                )
+                scanner_manifest.append((entry.skill_id, input_path))
+                staging_dirs.append(placeholder)
+                if input_path != placeholder:
+                    staging_dirs.append(input_path)
 
         if not scanner_manifest:
             continue

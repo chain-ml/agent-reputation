@@ -46,7 +46,9 @@ async def build_manifest(
     entries = []
     for row in rows:
         mcp_refs = row.get("mcp_server_refs")
-        mcp_servers = list(mcp_refs) if mcp_refs else None
+        # Preserve [] vs None distinction: [] means "checked, no servers",
+        # None means "never checked". _infer_mcp_servers relies on this.
+        mcp_servers = list(mcp_refs) if mcp_refs is not None else None
         entries.append(
             ManifestEntry(
                 skill_id=row["id"],

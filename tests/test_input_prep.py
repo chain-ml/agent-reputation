@@ -22,9 +22,15 @@ class TestPassthroughScanners:
         assert result == tmp_path
 
     @pytest.mark.asyncio
-    async def test_cisco_skill_passthrough(self, tmp_path):
+    async def test_cisco_skill_with_skill_md(self, tmp_path):
+        (tmp_path / "SKILL.md").write_text("---\nname: test\n---\n# Test")
         result = await prepare_for_scanner("cisco-skill", tmp_path, "test-skill")
         assert result == tmp_path
+
+    @pytest.mark.asyncio
+    async def test_cisco_skill_without_skill_md(self, tmp_path):
+        result = await prepare_for_scanner("cisco-skill", tmp_path, "test-skill")
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_snyk_passthrough(self, tmp_path):
@@ -63,10 +69,10 @@ async def get_weather(city: str, units: str = "celsius"):
         assert len(tools["tools"]) == 1
         assert tools["tools"][0]["name"] == "get_weather"
 
-    def test_no_tools_returns_skill_dir(self, tmp_path):
+    def test_no_tools_returns_none(self, tmp_path):
         # Empty dir, no tools.json, no Python files
         result = _prepare_cisco_mcp(tmp_path, "test-skill")
-        assert result == tmp_path
+        assert result is None
 
 
 class TestMcpHoundPrep:

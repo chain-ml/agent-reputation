@@ -12,7 +12,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # Scanners that need the source directory as-is
-_PASSTHROUGH_SCANNERS = {"aguara", "cisco-skill", "snyk"}
+_PASSTHROUGH_SCANNERS = {"aguara", "snyk"}
 
 
 async def prepare_for_scanner(
@@ -21,7 +21,7 @@ async def prepare_for_scanner(
     skill_id: str,
     *,
     mcp_servers: list[str] | None = None,
-) -> Path:
+) -> Path | None:
     """Prepare input for a specific scanner.
 
     For passthrough scanners, returns skill_dir unchanged.
@@ -34,8 +34,16 @@ async def prepare_for_scanner(
         mcp_servers: MCP server names from SKILL.md metadata.
 
     Returns:
-        Path to use as scanner input (may be skill_dir or a staging dir).
+        Path to use as scanner input (may be skill_dir or a staging dir),
+        or None if the required input files cannot be prepared.
     """
+    if scanner_name == "cisco-skill":
+        # cisco-skill requires SKILL.md at the repo root
+        if not (skill_dir / "SKILL.md").exists():
+            logger.info("No SKILL.md found for %s, skipping cisco-skill", skill_id)
+            return None
+        return skill_dir
+
     if scanner_name in _PASSTHROUGH_SCANNERS:
         return skill_dir
 
@@ -79,7 +87,7 @@ def _prepare_cisco_mcp(skill_dir: Path, skill_id: str) -> Path:
         return staging
 
     logger.info("Could not generate tools.json for %s, skipping cisco-mcp", skill_id)
-    return skill_dir
+    return None
 
 
 def _prepare_mcphound(

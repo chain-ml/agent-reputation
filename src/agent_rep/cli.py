@@ -113,6 +113,18 @@ def _infer_mcp_servers(entry) -> list[str] | None:
                 name, entry.skill_id,
             )
             return [name]
+    # skills.sh skills: use the skill slug as the MCP server name
+    # Format: skills_sh:owner/repo/skill-name → skill-name
+    if entry.skill_id.startswith("skills_sh:"):
+        parts = entry.skill_id.split(":", 1)[1].split("/")
+        if len(parts) >= 3:
+            skill_name = parts[-1]
+            if skill_name:
+                logger.info(
+                    "Inferring MCP server name '%s' from skills.sh skill ID %s",
+                    skill_name, entry.skill_id,
+                )
+                return [skill_name]
     return None
 
 
@@ -302,11 +314,15 @@ async def _run_scan_for_entries(
             if entry.skill_id in fetched_map:
                 # Source-code path: use fetched repo
                 fetched_skill = fetched_map[entry.skill_id]
+                # For metadata scanners (mcphound), infer servers if not set
+                effective_servers = entry.mcp_servers
+                if not effective_servers and scanner_name in _METADATA_ONLY_SCANNERS:
+                    effective_servers = _infer_mcp_servers(entry)
                 input_path = await prepare_for_scanner(
                     scanner_name,
                     fetched_skill.local_path,
                     entry.skill_id,
-                    mcp_servers=entry.mcp_servers,
+                    mcp_servers=effective_servers,
                 )
                 if input_path is None:
                     continue

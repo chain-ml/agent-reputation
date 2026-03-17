@@ -96,8 +96,11 @@ def _prepare_mcphound(
     """Generate mcp-config.json for mcphound scanner (Claude Desktop config format)."""
     servers = mcp_servers or []
     if not servers:
-        logger.info("No MCP servers for %s, passing through skill_dir", skill_id)
-        return skill_dir
+        # Check if the source dir already contains an mcp-config.json
+        if (skill_dir / "mcp-config.json").exists():
+            return skill_dir
+        logger.info("No MCP servers for %s, skipping mcphound", skill_id)
+        return None
 
     config = {
         "mcpServers": {

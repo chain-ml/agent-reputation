@@ -28,9 +28,12 @@ logger = logging.getLogger(__name__)
 
 MCPHOUND_IMAGE = "agent-rep/mcphound:latest"
 
-# Rate limit backoff: start at 5s, double each retry, max 3 retries
-_INITIAL_BACKOFF = 5.0
-_MAX_RETRIES = 3
+# Rate limit backoff: start at 15s, double each retry, max 4 retries
+# (15s → 30s → 60s → 120s = ~225s total wait, respects MCPhound API limits)
+_INITIAL_BACKOFF = 15.0
+_MAX_RETRIES = 4
+# Cooldown between requests to avoid triggering rate limits proactively
+_REQUEST_COOLDOWN = 5.0
 
 SEVERITY_MAP = {
     "critical": Severity.CRITICAL,
@@ -68,13 +71,21 @@ class McpHoundScanner(BaseScanner):
             image=MCPHOUND_IMAGE,
             network="mcphound-api",
         )
+        self._last_request_time: float = 0.0
 
     async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run MCPhound on an MCP config file, with retry on rate limits."""
         cmd = ["--config", "/skill/mcp-config.json", "--format", "json", "--no-color"]
 
+        # Proactive cooldown between requests to respect rate limits
+        import time
+        elapsed = time.monotonic() - self._last_request_time
+        if elapsed < _REQUEST_COOLDOWN:
+            await asyncio.sleep(_REQUEST_COOLDOWN - elapsed)
+
         backoff = _INITIAL_BACKOFF
         for attempt in range(_MAX_RETRIES + 1):
+            self._last_request_time = time.monotonic()
             result = await self._sandbox.run(skill_path, cmd)
 
             # Check for rate limiting in stderr

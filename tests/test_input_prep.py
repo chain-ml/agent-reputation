@@ -87,12 +87,19 @@ class TestMcpHoundPrep:
         assert config["mcpServers"]["@example/server-a"]["command"] == "npx"
         assert config["mcpServers"]["@example/server-a"]["args"] == ["-y", "@example/server-a"]
 
-    def test_no_servers_passthrough(self, tmp_path):
+    def test_no_servers_returns_none(self, tmp_path):
         result = _prepare_mcphound(tmp_path, "test-skill", mcp_servers=[])
-        assert result == tmp_path
+        assert result is None
 
-    def test_none_servers_passthrough(self, tmp_path):
+    def test_none_servers_returns_none(self, tmp_path):
         result = _prepare_mcphound(tmp_path, "test-skill", mcp_servers=None)
+        assert result is None
+
+    def test_no_servers_but_existing_config(self, tmp_path):
+        """If mcp-config.json already exists in skill_dir, use it."""
+        config = {"mcpServers": {"test-server": {"command": "npx", "args": ["-y", "test-server"]}}}
+        (tmp_path / "mcp-config.json").write_text(json.dumps(config))
+        result = _prepare_mcphound(tmp_path, "test-skill", mcp_servers=[])
         assert result == tmp_path
 
 

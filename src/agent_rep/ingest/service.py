@@ -15,14 +15,27 @@ from agent_rep.ingest.api_clients import (
     fetch_public_api_outcomes,
     probe_public_api_sources,
 )
-from agent_rep.ingest.base import DataSourceCheck
+from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
 from agent_rep.ingest.fetch import PublicIngestLocations, load_public_batches
+from agent_rep.ingest.hosted_pages import (
+    build_aguara_watch_url,
+    build_clawsecure_match_key,
+    build_clawsecure_match_key_from_registry_row,
+    build_clawsecure_registry_scan,
+    build_skills_sh_partner_url,
+    parse_aguara_watch_page,
+    parse_skills_sh_partner_page,
+)
 from agent_rep.ingest.repository import (
     apply_clawhub_owner,
+    insert_scan_result,
+    load_aguara_watch_targets,
     load_clawhub_owner_cache,
     load_clawhub_owner_enrichment_candidates,
+    load_clawsecure_match_targets,
     load_github_logins_for_skills,
     load_github_repositories_for_skills,
+    load_skills_sh_partner_targets,
     persist_public_batch,
     record_data_source_check,
     upsert_clawhub_owner,
@@ -77,6 +90,17 @@ class ClawHubOwnerEnhancementResult:
     candidates_selected: int
     owners_cached: int
     owners_applied: int
+
+
+@dataclass(frozen=True)
+class HostedScanIngestResult:
+    """Summary of hosted result ingestion for existing DB-backed skills."""
+
+    source_id: str
+    targets_selected: int
+    scans_inserted: int
+    skipped: int
+    failed: int
 
 
 async def _persist_batches(
@@ -232,6 +256,273 @@ async def probe_sources(
         await record_data_source_check(conn, check)
 
     return SourceProbeResult(checks=checks)
+
+
+async def ingest_skills_sh_partner_pages(
+    conn: asyncpg.Connection,
+    *,
+    provider: str,
+    limit: int = 25,
+    only_missing: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> HostedScanIngestResult:
+    """Fetch real skills.sh partner result pages for already ingested skills."""
+    scanner_name = f"skills_sh_{provider}"
+    targets = await load_skills_sh_partner_targets(
+        conn,
+        scanner_name=scanner_name,
+        limit=limit,
+        only_missing=only_missing,
+    )
+    if not targets:
+        return HostedScanIngestResult(
+            source_id=f"{scanner_name}_pages",
+            targets_selected=0,
+            scans_inserted=0,
+            skipped=0,
+            failed=0,
+        )
+
+    async def _run(active_client: httpx.AsyncClient) -> HostedScanIngestResult:
+        inserted = 0
+        skipped = 0
+        failed = 0
+        for target in targets:
+            page_url = build_skills_sh_partner_url(target.source_url, provider)
+            if not page_url:
+                skipped += 1
+                continue
+            try:
+                response = await active_client.get(page_url)
+                if response.status_code == 404:
+                    skipped += 1
+                    continue
+                response.raise_for_status()
+                scan = parse_skills_sh_partner_page(
+                    target=target,
+                    provider=provider,
+                    page_url=page_url,
+                    document=response.text,
+                )
+                await insert_scan_result(conn, scan)
+                inserted += 1
+            except httpx.HTTPError:
+                failed += 1
+
+        await record_data_source_check(
+            conn,
+            DataSourceCheck(
+                source_id=f"{scanner_name}_pages",
+                source_type=DataSourceType.SCRAPE,
+                status=(
+                    DataSourceStatus.AVAILABLE
+                    if inserted
+                    else DataSourceStatus.UNAVAILABLE
+                ),
+                skills_covered=inserted,
+                notes=(
+                    f"Fetched {inserted} real skills.sh {provider} page(s); "
+                    f"{skipped} skipped, {failed} failed"
+                ),
+            ),
+        )
+        return HostedScanIngestResult(
+            source_id=f"{scanner_name}_pages",
+            targets_selected=len(targets),
+            scans_inserted=inserted,
+            skipped=skipped,
+            failed=failed,
+        )
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as transient_client:
+        return await _run(transient_client)
+
+
+async def ingest_aguara_watch_pages(
+    conn: asyncpg.Connection,
+    *,
+    registry: str,
+    base_url: str = "https://watch.aguarascan.com",
+    limit: int = 25,
+    only_missing: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> HostedScanIngestResult:
+    """Fetch real Aguara Watch report pages for existing skills."""
+    targets = await load_aguara_watch_targets(
+        conn,
+        registry=registry,
+        limit=limit,
+        only_missing=only_missing,
+    )
+    if not targets:
+        return HostedScanIngestResult(
+            source_id="aguara_watch_pages",
+            targets_selected=0,
+            scans_inserted=0,
+            skipped=0,
+            failed=0,
+        )
+
+    async def _run(active_client: httpx.AsyncClient) -> HostedScanIngestResult:
+        inserted = 0
+        skipped = 0
+        failed = 0
+        for target in targets:
+            page_url = build_aguara_watch_url(
+                registry=target.registry,
+                name=target.name,
+                source_url=target.source_url,
+                base_url=base_url,
+            )
+            if not page_url:
+                skipped += 1
+                continue
+            try:
+                response = await active_client.get(page_url)
+                if response.status_code == 404:
+                    skipped += 1
+                    continue
+                response.raise_for_status()
+                scan = parse_aguara_watch_page(
+                    target=target,
+                    page_url=page_url,
+                    document=response.text,
+                )
+                await insert_scan_result(conn, scan)
+                inserted += 1
+            except httpx.HTTPError:
+                failed += 1
+
+        await record_data_source_check(
+            conn,
+            DataSourceCheck(
+                source_id="aguara_watch_pages",
+                source_type=DataSourceType.SCRAPE,
+                status=(
+                    DataSourceStatus.AVAILABLE
+                    if inserted
+                    else DataSourceStatus.UNAVAILABLE
+                ),
+                skills_covered=inserted,
+                notes=(
+                    f"Fetched {inserted} real Aguara Watch report(s) for {registry}; "
+                    f"{skipped} skipped, {failed} failed"
+                ),
+            ),
+        )
+        return HostedScanIngestResult(
+            source_id="aguara_watch_pages",
+            targets_selected=len(targets),
+            scans_inserted=inserted,
+            skipped=skipped,
+            failed=failed,
+        )
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as transient_client:
+        return await _run(transient_client)
+
+
+async def ingest_clawsecure_registry_matches(
+    conn: asyncpg.Connection,
+    *,
+    base_url: str = "https://www.clawsecure.ai",
+    limit: int = 25,
+    max_pages: int = 5,
+    only_missing: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> HostedScanIngestResult:
+    """Fetch real ClawSecure registry rows and match them back onto existing skills."""
+    targets = await load_clawsecure_match_targets(conn, only_missing=only_missing)
+    if not targets:
+        return HostedScanIngestResult(
+            source_id="clawsecure_registry",
+            targets_selected=0,
+            scans_inserted=0,
+            skipped=0,
+            failed=0,
+        )
+
+    target_index: dict[str, list] = {}
+    for target in targets:
+        key = build_clawsecure_match_key(target)
+        if key:
+            target_index.setdefault(key, []).append(target)
+
+    async def _run(active_client: httpx.AsyncClient) -> HostedScanIngestResult:
+        inserted = 0
+        skipped = 0
+        failed = 0
+        seen_skill_ids: set[str] = set()
+        page = 1
+        page_size = max(limit, 25)
+
+        while inserted < limit and page <= max_pages:
+            try:
+                response = await active_client.get(
+                    f"{base_url.rstrip('/')}/api/registry",
+                    params={"page": page, "page_size": page_size},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except httpx.HTTPError:
+                failed += 1
+                break
+            rows = payload.get("rows", [])
+            if not rows:
+                break
+
+            for row in rows:
+                key = build_clawsecure_match_key_from_registry_row(row)
+                matches = target_index.get(key or "", [])
+                if not matches:
+                    skipped += 1
+                    continue
+                for target in matches:
+                    if target.skill_id in seen_skill_ids:
+                        continue
+                    scan = build_clawsecure_registry_scan(target=target, payload=row)
+                    await insert_scan_result(conn, scan)
+                    seen_skill_ids.add(target.skill_id)
+                    inserted += 1
+                    if inserted >= limit:
+                        break
+                if inserted >= limit:
+                    break
+            page += 1
+
+        await record_data_source_check(
+            conn,
+            DataSourceCheck(
+                source_id="clawsecure_registry",
+                source_type=DataSourceType.PUBLIC_API,
+                status=(
+                    DataSourceStatus.AVAILABLE
+                    if inserted
+                    else DataSourceStatus.UNAVAILABLE
+                ),
+                skills_covered=inserted,
+                notes=(
+                    f"Matched {inserted} existing skill(s) from ClawSecure registry; "
+                    f"{skipped} unmatched registry row(s), {failed} failed"
+                ),
+            ),
+        )
+        return HostedScanIngestResult(
+            source_id="clawsecure_registry",
+            targets_selected=min(len(target_index), limit),
+            scans_inserted=inserted,
+            skipped=skipped,
+            failed=failed,
+        )
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as transient_client:
+        return await _run(transient_client)
 
 
 async def ingest_github_profiles_for_skills(

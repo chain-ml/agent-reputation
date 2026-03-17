@@ -1033,6 +1033,126 @@ def ingest_public_api(
     _run_async(_ingest_public_api())
 
 
+@main.command("ingest-skills-sh-pages")
+@click.option(
+    "--provider",
+    type=click.Choice(["snyk", "socket", "gen"]),
+    required=True,
+    help="skills.sh provider page to fetch",
+)
+@click.option("--limit", type=int, default=25, show_default=True)
+@click.option("--all/--missing-only", default=True, help="Refresh even if scans already exist")
+def ingest_skills_sh_pages(provider: str, limit: int, all: bool) -> None:
+    """Fetch real skills.sh provider audit pages for already ingested skills."""
+
+    async def _ingest_skills_sh_pages():
+        from agent_rep.ingest.service import ingest_skills_sh_partner_pages
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_skills_sh_partner_pages(
+                conn,
+                provider=provider,
+                limit=limit,
+                only_missing=not all,
+            )
+        await pool.close()
+
+        console.print(
+            f"[green]Fetched real skills.sh {provider} pages[/green]: "
+            f"{result.scans_inserted} scan(s) inserted"
+        )
+        console.print(
+            f"Targets selected: {result.targets_selected}; "
+            f"skipped: {result.skipped}; failed: {result.failed}"
+        )
+
+    _run_async(_ingest_skills_sh_pages())
+
+
+@main.command("ingest-aguara-watch")
+@click.option(
+    "--registry",
+    type=click.Choice(["clawhub", "skills_sh"]),
+    required=True,
+    help="Registry cohort to resolve public Aguara Watch pages for",
+)
+@click.option("--limit", type=int, default=25, show_default=True)
+@click.option("--base-url", type=str, default="https://watch.aguarascan.com", show_default=True)
+@click.option("--all/--missing-only", default=False, help="Refresh even if scans already exist")
+def ingest_aguara_watch(
+    registry: str,
+    limit: int,
+    base_url: str,
+    all: bool,
+) -> None:
+    """Fetch real Aguara Watch report pages for existing skills."""
+
+    async def _ingest_aguara_watch():
+        from agent_rep.ingest.service import ingest_aguara_watch_pages
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_aguara_watch_pages(
+                conn,
+                registry=registry,
+                base_url=base_url,
+                limit=limit,
+                only_missing=not all,
+            )
+        await pool.close()
+
+        console.print(
+            f"[green]Fetched real Aguara Watch pages for {registry}[/green]: "
+            f"{result.scans_inserted} scan(s) inserted"
+        )
+        console.print(
+            f"Targets selected: {result.targets_selected}; "
+            f"skipped: {result.skipped}; failed: {result.failed}"
+        )
+
+    _run_async(_ingest_aguara_watch())
+
+
+@main.command("ingest-clawsecure-registry")
+@click.option("--limit", type=int, default=25, show_default=True)
+@click.option("--max-pages", type=int, default=5, show_default=True)
+@click.option("--base-url", type=str, default="https://www.clawsecure.ai", show_default=True)
+@click.option("--all/--missing-only", default=False, help="Refresh even if scans already exist")
+def ingest_clawsecure_registry(
+    limit: int,
+    max_pages: int,
+    base_url: str,
+    all: bool,
+) -> None:
+    """Fetch real ClawSecure registry rows and match them onto existing skills."""
+
+    async def _ingest_clawsecure_registry():
+        from agent_rep.ingest.service import ingest_clawsecure_registry_matches
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            result = await ingest_clawsecure_registry_matches(
+                conn,
+                base_url=base_url,
+                limit=limit,
+                max_pages=max_pages,
+                only_missing=not all,
+            )
+        await pool.close()
+
+        console.print(
+            "[green]Fetched real ClawSecure registry matches[/green]: "
+            f"{result.scans_inserted} scan(s) inserted"
+        )
+        console.print(
+            f"Targets selected: {result.targets_selected}; "
+            f"skipped: {result.skipped}; failed: {result.failed}"
+        )
+
+    _run_async(_ingest_clawsecure_registry())
+
+
 @main.command("week2-report")
 @click.option(
     "--holdout-only/--all-labeled",

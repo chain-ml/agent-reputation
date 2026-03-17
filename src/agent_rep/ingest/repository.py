@@ -17,6 +17,7 @@ from agent_rep.ingest.base import (
     SkillRecord,
 )
 from agent_rep.ingest.github_repos import GitHubRepoMetadata, extract_github_repo_full_name
+from agent_rep.ingest.hosted_pages import HostedScanTarget
 from agent_rep.ingest.pipeline import PublicSourceBatch
 from agent_rep.models import Finding, RiskLayer, ScanResult, Severity
 
@@ -200,6 +201,19 @@ class ClawHubOwnerEnhancementCandidate:
     github_owner_type: str | None
     dev_github_account_age_days: int | None
     dev_github_public_repos: int | None
+
+
+def _row_to_hosted_scan_target(
+    row: asyncpg.Record | dict[str, Any],
+) -> HostedScanTarget:
+    return HostedScanTarget(
+        skill_id=row["id"],
+        registry=row["registry"],
+        name=row["name"],
+        version=row.get("version"),
+        source_url=row.get("source_url"),
+        content_hash=row.get("content_hash"),
+    )
 
 
 def _jsonb(value: Any) -> str:
@@ -829,6 +843,130 @@ async def load_recent_clawhub_detail_cache(
         freshness_hours,
     )
     return {row["name"]: row.get("developer_github") for row in rows if row.get("name")}
+
+
+async def load_skills_sh_partner_targets(
+    conn: asyncpg.Connection,
+    *,
+    scanner_name: str,
+    limit: int,
+    only_missing: bool = True,
+) -> list[HostedScanTarget]:
+    """Load skills.sh skills with source URLs that can be enriched from provider pages."""
+    not_exists_clause = ""
+    args: list[object] = []
+    if only_missing:
+        args.append(scanner_name)
+        not_exists_clause = (
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM scan_results sr "
+            "  WHERE sr.skill_id = skills.id AND sr.scanner_name = $1"
+            ")"
+        )
+    args.append(limit)
+    limit_placeholder = f"${len(args)}"
+
+    rows = await conn.fetch(
+        f"""
+        SELECT
+            skills.id,
+            skills.registry,
+            skills.name,
+            skills.version,
+            skills.source_url,
+            skills.content_hash
+        FROM skills
+        WHERE skills.registry = 'skills_sh'
+          AND skills.source_url LIKE 'https://skills.sh/%'
+          {not_exists_clause}
+        ORDER BY skills.id
+        LIMIT {limit_placeholder}
+        """,
+        *args,
+    )
+    return [_row_to_hosted_scan_target(row) for row in rows]
+
+
+async def load_aguara_watch_targets(
+    conn: asyncpg.Connection,
+    *,
+    registry: str,
+    limit: int,
+    only_missing: bool = True,
+) -> list[HostedScanTarget]:
+    """Load DB-backed skills that have a deterministic public Aguara Watch report URL."""
+    args: list[object] = [registry]
+    not_exists_clause = ""
+    if only_missing:
+        args.append("aguara_watch")
+        not_exists_clause = (
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM scan_results sr "
+            f"  WHERE sr.skill_id = skills.id AND sr.scanner_name = ${len(args)}"
+            f")"
+        )
+    args.append(limit)
+    limit_placeholder = f"${len(args)}"
+
+    rows = await conn.fetch(
+        f"""
+        SELECT
+            skills.id,
+            skills.registry,
+            skills.name,
+            skills.version,
+            skills.source_url,
+            skills.content_hash
+        FROM skills
+        WHERE skills.registry = $1
+          AND skills.source_url IS NOT NULL
+          AND skills.source_url != ''
+          {not_exists_clause}
+        ORDER BY skills.id
+        LIMIT {limit_placeholder}
+        """,
+        *args,
+    )
+    return [_row_to_hosted_scan_target(row) for row in rows]
+
+
+async def load_clawsecure_match_targets(
+    conn: asyncpg.Connection,
+    *,
+    only_missing: bool = True,
+) -> list[HostedScanTarget]:
+    """Load existing skills that can be matched against the ClawSecure registry feed."""
+    args: list[object] = []
+    not_exists_clause = ""
+    if only_missing:
+        args.append("clawsecure")
+        not_exists_clause = (
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM scan_results sr "
+            "  WHERE sr.skill_id = skills.id AND sr.scanner_name = $1"
+            ")"
+        )
+
+    rows = await conn.fetch(
+        f"""
+        SELECT
+            skills.id,
+            skills.registry,
+            skills.name,
+            skills.version,
+            skills.source_url,
+            skills.content_hash
+        FROM skills
+        WHERE (
+              (skills.registry = 'skills_sh' AND skills.source_url LIKE 'https://skills.sh/%')
+           OR skills.registry = 'clawhub'
+        )
+          {not_exists_clause}
+        ORDER BY skills.registry, skills.id
+        """,
+        *args,
+    )
+    return [_row_to_hosted_scan_target(row) for row in rows]
 
 
 async def load_clawhub_owner_cache(conn: asyncpg.Connection) -> dict[str, str | None]:

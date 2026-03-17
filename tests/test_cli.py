@@ -27,6 +27,7 @@ from agent_rep.ingest.repository import (
 from agent_rep.ingest.service import (
     ClawHubOwnerEnhancementResult,
     GitHubRepoIngestResult,
+    HostedScanIngestResult,
     PublicIngestResult,
     SourceProbeResult,
 )
@@ -259,6 +260,72 @@ class TestIngestPublicApiCommand:
 
         assert result.exit_code == 0
         assert "10/12 repositories updated" in result.output
+
+    def test_ingest_skills_sh_pages(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        ingest_result = HostedScanIngestResult(
+            source_id="skills_sh_snyk_pages",
+            targets_selected=10,
+            scans_inserted=8,
+            skipped=1,
+            failed=1,
+        )
+
+        with patch(
+            "agent_rep.cli.get_pool",
+            side_effect=get_pool_coro,
+        ), patch(
+            "agent_rep.ingest.service.ingest_skills_sh_partner_pages",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-skills-sh-pages", "--provider", "snyk"])
+
+        assert result.exit_code == 0
+        assert "8 scan(s) inserted" in result.output
+
+    def test_ingest_aguara_watch(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        ingest_result = HostedScanIngestResult(
+            source_id="aguara_watch_pages",
+            targets_selected=10,
+            scans_inserted=9,
+            skipped=1,
+            failed=0,
+        )
+
+        with patch(
+            "agent_rep.cli.get_pool",
+            side_effect=get_pool_coro,
+        ), patch(
+            "agent_rep.ingest.service.ingest_aguara_watch_pages",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-aguara-watch", "--registry", "skills_sh"])
+
+        assert result.exit_code == 0
+        assert "9 scan(s) inserted" in result.output
+
+    def test_ingest_clawsecure_registry(self, runner, mock_pool):
+        get_pool_coro, _ = mock_pool
+        ingest_result = HostedScanIngestResult(
+            source_id="clawsecure_registry",
+            targets_selected=10,
+            scans_inserted=7,
+            skipped=3,
+            failed=0,
+        )
+
+        with patch(
+            "agent_rep.cli.get_pool",
+            side_effect=get_pool_coro,
+        ), patch(
+            "agent_rep.ingest.service.ingest_clawsecure_registry_matches",
+            return_value=ingest_result,
+        ):
+            result = runner.invoke(main, ["ingest-clawsecure-registry", "--limit", "10"])
+
+        assert result.exit_code == 0
+        assert "7 scan(s) inserted" in result.output
 
     def test_enhance_clawhub_owners(self, runner, mock_pool):
         get_pool_coro, _ = mock_pool

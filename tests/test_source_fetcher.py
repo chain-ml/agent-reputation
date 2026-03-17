@@ -11,6 +11,7 @@ from agent_rep.scanners.source_fetcher import (
     FetchedSkill,
     _cache_path,
     _is_cache_fresh,
+    _normalize_clone_url,
     _url_hash,
     cleanup_cache,
     fetch_batch,
@@ -29,6 +30,17 @@ class TestUrlHash:
         h1 = _url_hash("https://github.com/org/repo1")
         h2 = _url_hash("https://github.com/org/repo2")
         assert h1 != h2
+
+
+class TestNormalizeCloneUrl:
+    def test_git_protocol_converted(self):
+        assert _normalize_clone_url("git://github.com/org/repo") == "https://github.com/org/repo"
+
+    def test_https_unchanged(self):
+        assert _normalize_clone_url("https://github.com/org/repo") == "https://github.com/org/repo"
+
+    def test_non_github_git_protocol_unchanged(self):
+        assert _normalize_clone_url("git://gitlab.com/org/repo") == "git://gitlab.com/org/repo"
 
 
 class TestCacheFreshness:
@@ -164,6 +176,36 @@ class TestFetchBatch:
 
         assert len(results) == 1
         assert results[0].skill_id == "skill1"
+
+
+    @pytest.mark.asyncio
+    async def test_batch_deduplicates_urls(self, tmp_path):
+        """Multiple skills sharing the same URL should only clone once."""
+        shared_url = "https://github.com/test/monorepo"
+        skills = [
+            ("skill1", shared_url),
+            ("skill2", shared_url),
+            ("skill3", shared_url),
+        ]
+
+        fetch_count = 0
+
+        async def _mock_fetch(url, *, cache_dir, force=False):
+            nonlocal fetch_count
+            fetch_count += 1
+            dest = _cache_path(cache_dir, url)
+            dest.mkdir(parents=True, exist_ok=True)
+            return dest
+
+        with patch("agent_rep.scanners.source_fetcher.fetch_skill_source",
+                    side_effect=_mock_fetch):
+            results = await fetch_batch(skills, cache_dir=tmp_path)
+
+        assert fetch_count == 1  # Only one clone for the shared URL
+        assert len(results) == 3  # All three skills get results
+        assert {r.skill_id for r in results} == {"skill1", "skill2", "skill3"}
+        # All point to the same local path
+        assert len({r.local_path for r in results}) == 1
 
 
 class TestCleanupCache:

@@ -361,8 +361,8 @@ async def _run_scan_for_entries(
                     status_counts[status] += 1
                 _progress.update(_task, completed=done)
 
-            # Scanners with external API calls need lower parallelism
-            scanner_parallel = min(parallel, 2) if scanner_name == "mcphound" else parallel
+            # mcphound calls an external API with strict rate limits; serialize requests
+            scanner_parallel = 1 if scanner_name == "mcphound" else parallel
             results = await run_batch(
                 scanner_manifest,
                 scanner_instance,

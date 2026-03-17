@@ -1089,6 +1089,17 @@ def _row_to_suspicious_clawhub_candidate(
     )
 
 
+def _jsonb_to_dict(value: Any) -> dict:
+    """Convert a JSONB value from asyncpg (returned as str) to a dict."""
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        return json.loads(value)
+    if isinstance(value, dict):
+        return value
+    return {}
+
+
 def _row_to_suspicious_skills_sh_candidate(
     row: asyncpg.Record | dict[str, Any],
 ) -> SuspiciousSkillsShCandidate:
@@ -1107,8 +1118,8 @@ def _row_to_suspicious_skills_sh_candidate(
         scan_count=row.get("scan_count") or 0,
         scanner_count=row.get("scanner_count") or 0,
         scanners=list(row.get("scanners") or []),
-        scanner_scores=dict(row.get("scanner_scores") or {}),
-        scanner_risk_levels=dict(row.get("scanner_risk_levels") or {}),
+        scanner_scores=_jsonb_to_dict(row.get("scanner_scores")),
+        scanner_risk_levels=_jsonb_to_dict(row.get("scanner_risk_levels")),
         max_risk_level=row.get("max_risk_level"),
         max_risk_score=row.get("max_risk_score"),
     )

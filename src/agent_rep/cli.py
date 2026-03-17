@@ -309,6 +309,7 @@ async def _run_scan_for_entries(
 
         scanner_manifest: list[tuple[str, Path]] = []
         staging_dirs: list[Path] = []
+        prep_skipped: int = 0
 
         for entry in per_scanner_entries:
             if entry.skill_id in fetched_map:
@@ -325,6 +326,7 @@ async def _run_scan_for_entries(
                     mcp_servers=effective_servers,
                 )
                 if input_path is None:
+                    prep_skipped += 1
                     continue
                 scanner_manifest.append((entry.skill_id, input_path))
                 if input_path != fetched_skill.local_path:
@@ -349,6 +351,13 @@ async def _run_scan_for_entries(
                 staging_dirs.append(placeholder)
                 if input_path != placeholder:
                     staging_dirs.append(input_path)
+
+        if prep_skipped:
+            console.print(
+                f"[yellow]  ⚠ {scanner_name}: skipped {prep_skipped} skill(s) "
+                f"during input prep (missing required files at repo root — "
+                f"skills.sh monorepo subdirs not yet supported)[/yellow]"
+            )
 
         if not scanner_manifest:
             continue

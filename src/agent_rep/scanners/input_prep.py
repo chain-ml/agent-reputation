@@ -38,9 +38,17 @@ async def prepare_for_scanner(
         or None if the required input files cannot be prepared.
     """
     if scanner_name == "cisco-skill":
-        # cisco-skill requires SKILL.md at the repo root
+        # cisco-skill requires SKILL.md in the scan directory.
+        # For skills.sh monorepos, we clone the repo root but the skill lives
+        # in a subdirectory — so SKILL.md won't be at the root. This is a
+        # known limitation; proper fix requires threading subdir paths through
+        # the fetch pipeline.
         if not (skill_dir / "SKILL.md").exists():
-            logger.info("No SKILL.md found for %s, skipping cisco-skill", skill_id)
+            logger.warning(
+                "No SKILL.md at repo root for %s — skipping cisco-skill "
+                "(skills.sh monorepo skills require subdir-aware fetching)",
+                skill_id,
+            )
             return None
         return skill_dir
 
@@ -86,7 +94,11 @@ def _prepare_cisco_mcp(skill_dir: Path, skill_id: str) -> Path:
         (staging / "tools.json").write_text(json.dumps({"tools": tools}, indent=2))
         return staging
 
-    logger.info("Could not generate tools.json for %s, skipping cisco-mcp", skill_id)
+    logger.warning(
+        "Could not generate tools.json for %s — skipping cisco-mcp "
+        "(no tools.json, @mcp.tool() decorators, or SKILL.md tool headers found at repo root)",
+        skill_id,
+    )
     return None
 
 

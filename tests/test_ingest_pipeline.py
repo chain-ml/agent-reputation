@@ -21,6 +21,16 @@ from agent_rep.ingest.fetch import (
     load_json_document,
     load_public_batches,
 )
+from agent_rep.ingest.hosted_pages import (
+    HostedScanTarget,
+    build_aguara_watch_url,
+    build_clawsecure_match_key,
+    build_clawsecure_match_key_from_registry_row,
+    build_clawsecure_registry_scan,
+    build_skills_sh_partner_url,
+    parse_aguara_watch_page,
+    parse_skills_sh_partner_page,
+)
 from agent_rep.ingest.pipeline import (
     build_clawhub_batch,
     build_clawsecure_batch,
@@ -265,6 +275,139 @@ def test_public_source_batch_builders_cover_skills_scans_and_profiles() -> None:
     assert len(merged.skills) == 3
     assert len(merged.scans) == 5
     assert set(merged.github_profiles) == {"octocat", "microsoft"}
+
+
+def test_parse_skills_sh_partner_page_from_real_markup() -> None:
+    target = HostedScanTarget(
+        skill_id="skills_sh:openai/skills/security-ownership-map",
+        registry="skills_sh",
+        name="openai/skills/security-ownership-map",
+        version=None,
+        source_url="https://skills.sh/openai/skills/security-ownership-map",
+        content_hash="abc123",
+    )
+    document = """
+    <div class="text-xs font-mono px-2 py-1 rounded">Risk Level: MEDIUM</div>
+    <div><dt>Analyzed</dt><dd>Feb 15, 2026, 08:21 PM</dd></div>
+    <script>self.__next_f.push([1,"..."
+    "\\"dangerouslySetInnerHTML\\":{\\"__html\\":\\""
+    "<p><span>MEDIUM</span> W011: Third-party content exposure detected.</p>"
+    "<ul><li>Runs git on a user-specified repository.</li></ul>"
+    "\\"}..."])</script>
+    """
+    scan = parse_skills_sh_partner_page(
+        target=target,
+        provider="snyk",
+        page_url="https://skills.sh/openai/skills/security-ownership-map/security/snyk",
+        document=document,
+    )
+    assert scan.scanner_name == "skills_sh_snyk"
+    assert scan.risk_score == pytest.approx(0.6)
+    assert scan.findings_count == 2
+    assert scan.findings[0].category == "w011"
+
+
+def test_parse_aguara_watch_page_from_real_markup() -> None:
+    target = HostedScanTarget(
+        skill_id="skills_sh:sickn33/antigravity-awesome-skills/cloud-penetration-testing",
+        registry="skills_sh",
+        name="sickn33/antigravity-awesome-skills/cloud-penetration-testing",
+        version=None,
+        source_url="https://skills.sh/sickn33/antigravity-awesome-skills/cloud-penetration-testing",
+        content_hash="deadbeef",
+    )
+    document = """
+    <meta
+      name="description"
+      content="Security scan report for cloud-penetration-testing from Skills.sh.
+      Score: 0/100 (Grade F). 17 finding(s) detected."
+    >
+    <p class="text-xs text-gray-500 mb-1">Last Scanned</p>
+    <p class="text-sm text-gray-300 font-mono">Feb 20, 2026</p>
+    <div
+      class="border border-gray-800/50 rounded-xl overflow-hidden
+      hover:border-gray-700/50 transition-colors"
+    >
+      <div class="flex items-center gap-3 px-4 py-2.5 bg-gray-800/20">
+        <span
+          class="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium
+          rounded-full border shrink-0 bg-red-500/20 text-red-400 border-red-500/30"
+        >CRITICAL</span>
+        <div class="flex-1 min-w-0">
+          <span class="text-sm text-gray-200 font-medium">Cloud metadata URL</span>
+          <span class="text-xs text-gray-600 ml-2 hidden sm:inline">SSRF_001</span>
+        </div>
+        <span class="text-xs text-gray-600 shrink-0 hidden sm:inline">
+          <a
+            href="/categories/ssrf-cloud/"
+            class="hover:text-aguara-400 transition-colors"
+          >ssrf-cloud</a>
+        </span>
+      </div>
+      <div class="px-4 py-2 border-t border-gray-800/30">
+        <p class="text-xs text-gray-400">Detects cloud metadata service access</p>
+      </div>
+      <div class="px-4 py-2.5 bg-gray-950/30 border-t border-gray-800/30"><pre><code>curl http://169.254.169.254</code></pre></div>
+    </div>
+    """
+    scan = parse_aguara_watch_page(
+        target=target,
+        page_url="https://watch.aguarascan.com/skills/skills-sh/sickn33_antigravity-awesome-skills__cloud-penetration-testing/",
+        document=document,
+    )
+    assert scan.scanner_name == "aguara_watch"
+    assert scan.risk_score == pytest.approx(1.0)
+    assert scan.findings_count == 1
+    assert scan.findings[0].cwe_id == "SSRF_001"
+
+
+def test_clawsecure_registry_matching_and_scan_builder() -> None:
+    skills_target = HostedScanTarget(
+        skill_id="skills_sh:sickn33/antigravity-awesome-skills/cloud-penetration-testing",
+        registry="skills_sh",
+        name="sickn33/antigravity-awesome-skills/cloud-penetration-testing",
+        version=None,
+        source_url="https://skills.sh/sickn33/antigravity-awesome-skills/cloud-penetration-testing",
+        content_hash="deadbeef",
+    )
+    clawhub_target = HostedScanTarget(
+        skill_id="clawhub:peekaboo@1.0.0",
+        registry="clawhub",
+        name="peekaboo",
+        version="1.0.0",
+        source_url="https://clawhub.ai/skills/peekaboo",
+        content_hash="beadfeed",
+    )
+    assert build_skills_sh_partner_url(skills_target.source_url, "snyk") == (
+        "https://skills.sh/sickn33/antigravity-awesome-skills/cloud-penetration-testing/security/snyk"
+    )
+    assert build_aguara_watch_url(
+        registry="skills_sh",
+        name=skills_target.name,
+        source_url=skills_target.source_url,
+    ) == (
+        "https://watch.aguarascan.com/skills/skills-sh/"
+        "sickn33_antigravity-awesome-skills__cloud-penetration-testing/"
+    )
+    assert build_clawsecure_match_key(skills_target) == "github:sickn33/antigravity-awesome-skills"
+    assert build_clawsecure_match_key(clawhub_target) == "clawhub:peekaboo"
+    payload = {
+        "scanId": "2ec8c43f9afdc3da",
+        "agentName": "af8f76622324c148",
+        "creator": "sickn33",
+        "score": 0,
+        "riskLevel": "High Risk",
+        "sourceUrl": "https://github.com/sickn33/antigravity-awesome-skills",
+        "scannedAt": "2026-03-17T17:08:21.647+00:00",
+    }
+    assert (
+        build_clawsecure_match_key_from_registry_row(payload)
+        == "github:sickn33/antigravity-awesome-skills"
+    )
+    scan = build_clawsecure_registry_scan(target=skills_target, payload=payload)
+    assert scan.scanner_name == "clawsecure"
+    assert scan.findings_count == 1
+    assert scan.risk_score == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio

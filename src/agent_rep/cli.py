@@ -113,6 +113,18 @@ def _infer_mcp_servers(entry) -> list[str] | None:
                 name, entry.skill_id,
             )
             return [name]
+    # skills.sh skills: use the skill slug as the MCP server name
+    # Format: skills_sh:owner/repo/skill-name → skill-name
+    if entry.skill_id.startswith("skills_sh:"):
+        parts = entry.skill_id.split(":", 1)[1].split("/")
+        if len(parts) >= 3:
+            skill_name = parts[-1]
+            if skill_name:
+                logger.info(
+                    "Inferring MCP server name '%s' from skills.sh skill ID %s",
+                    skill_name, entry.skill_id,
+                )
+                return [skill_name]
     return None
 
 
@@ -297,17 +309,25 @@ async def _run_scan_for_entries(
 
         scanner_manifest: list[tuple[str, Path]] = []
         staging_dirs: list[Path] = []
+        prep_skipped: int = 0
 
         for entry in per_scanner_entries:
             if entry.skill_id in fetched_map:
                 # Source-code path: use fetched repo
                 fetched_skill = fetched_map[entry.skill_id]
+                # For metadata scanners (mcphound), infer servers if not set
+                effective_servers = entry.mcp_servers
+                if not effective_servers and scanner_name in _METADATA_ONLY_SCANNERS:
+                    effective_servers = _infer_mcp_servers(entry)
                 input_path = await prepare_for_scanner(
                     scanner_name,
                     fetched_skill.local_path,
                     entry.skill_id,
-                    mcp_servers=entry.mcp_servers,
+                    mcp_servers=effective_servers,
                 )
+                if input_path is None:
+                    prep_skipped += 1
+                    continue
                 scanner_manifest.append((entry.skill_id, input_path))
                 if input_path != fetched_skill.local_path:
                     staging_dirs.append(input_path)
@@ -323,10 +343,21 @@ async def _run_scan_for_entries(
                     entry.skill_id,
                     mcp_servers=servers,
                 )
+                if input_path is None:
+                    import shutil as _shutil
+                    _shutil.rmtree(placeholder, ignore_errors=True)
+                    continue
                 scanner_manifest.append((entry.skill_id, input_path))
                 staging_dirs.append(placeholder)
                 if input_path != placeholder:
                     staging_dirs.append(input_path)
+
+        if prep_skipped:
+            console.print(
+                f"[yellow]  ⚠ {scanner_name}: skipped {prep_skipped} skill(s) "
+                f"during input prep (missing required files at repo root — "
+                f"skills.sh monorepo subdirs not yet supported)[/yellow]"
+            )
 
         if not scanner_manifest:
             continue
@@ -355,11 +386,13 @@ async def _run_scan_for_entries(
                     status_counts[status] += 1
                 _progress.update(_task, completed=done)
 
+            # mcphound calls an external API with strict rate limits; serialize requests
+            scanner_parallel = 1 if scanner_name == "mcphound" else parallel
             results = await run_batch(
                 scanner_manifest,
                 scanner_instance,
                 pool,
-                max_parallel=parallel,
+                max_parallel=scanner_parallel,
                 on_progress=_on_progress,
             )
 
@@ -1555,7 +1588,6 @@ def scan_emerging(
 
             manifest_entries: list[ManifestEntry] = []
             payload: list[dict[str, object]] = []
-            unresolved_count = 0
             for candidate in candidates:
                 resolved_url = _normalize_git_source_url(candidate.source_url)
                 payload.append(
@@ -1566,25 +1598,19 @@ def scan_emerging(
                         "resolved_source_url": resolved_url,
                     }
                 )
-                if resolved_url is None:
-                    unresolved_count += 1
-                    continue
+                # Pass all entries through — _run_scan_for_entries handles
+                # npm resolution for non-git URLs and metadata-only scanning
                 manifest_entries.append(
                     ManifestEntry(
                         skill_id=candidate.skill_id,
-                        source_url=resolved_url,
+                        source_url=resolved_url or candidate.source_url,
+                        mcp_servers=getattr(candidate, "mcp_servers", None),
                     )
                 )
 
             if output:
                 Path(output).write_text(json.dumps(payload, indent=2) + "\n")
                 console.print(f"[green]Wrote emerging scan manifest to {output}[/green]")
-
-            if unresolved_count:
-                console.print(
-                    f"[yellow]{unresolved_count} candidate(s) skipped before scan because "
-                    "their source URLs could not be resolved to cloneable repos[/yellow]"
-                )
 
             scanner_manifests: dict[str, list[ManifestEntry]] = {}
             async with pool.acquire() as conn:

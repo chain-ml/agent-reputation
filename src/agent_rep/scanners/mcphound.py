@@ -16,6 +16,7 @@ Ownership: Claude Code (ccode-spike branch)
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -26,6 +27,13 @@ from agent_rep.scanners.base import BaseScanner, DockerSandbox
 logger = logging.getLogger(__name__)
 
 MCPHOUND_IMAGE = "agent-rep/mcphound:latest"
+
+# Rate limit backoff: start at 15s, double each retry, max 4 retries
+# (15s → 30s → 60s → 120s = ~225s total wait, respects MCPhound API limits)
+_INITIAL_BACKOFF = 15.0
+_MAX_RETRIES = 4
+# Cooldown between requests to avoid triggering rate limits proactively
+_REQUEST_COOLDOWN = 5.0
 
 SEVERITY_MAP = {
     "critical": Severity.CRITICAL,
@@ -41,6 +49,8 @@ class McpHoundScanner(BaseScanner):
 
     MCPhound scans MCP configuration files (e.g. claude_desktop_config.json)
     for security issues. The config file must be at ``skill_path/mcp-config.json``.
+
+    Includes exponential backoff for MCPhound API rate limits.
     """
 
     @property
@@ -61,13 +71,34 @@ class McpHoundScanner(BaseScanner):
             image=MCPHOUND_IMAGE,
             network="mcphound-api",
         )
+        self._last_request_time: float = 0.0
 
     async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
-        """Run MCPhound on an MCP config file."""
-        result = await self._sandbox.run(
-            skill_path,
-            ["--config", "/skill/mcp-config.json", "--format", "json", "--no-color"],
-        )
+        """Run MCPhound on an MCP config file, with retry on rate limits."""
+        cmd = ["--config", "/skill/mcp-config.json", "--format", "json", "--no-color"]
+
+        # Proactive cooldown between requests to respect rate limits
+        import time
+        elapsed = time.monotonic() - self._last_request_time
+        if elapsed < _REQUEST_COOLDOWN:
+            await asyncio.sleep(_REQUEST_COOLDOWN - elapsed)
+
+        backoff = _INITIAL_BACKOFF
+        for attempt in range(_MAX_RETRIES + 1):
+            self._last_request_time = time.monotonic()
+            result = await self._sandbox.run(skill_path, cmd)
+
+            # Check for rate limiting in stderr
+            if "rate limit" in result.stderr.lower() and attempt < _MAX_RETRIES:
+                logger.info(
+                    "MCPhound rate limited for %s, retrying in %.0fs (attempt %d/%d)",
+                    skill_id, backoff, attempt + 1, _MAX_RETRIES,
+                )
+                await asyncio.sleep(backoff)
+                backoff *= 2
+                continue
+
+            break
 
         findings = self.parse_output(result.stdout)
 

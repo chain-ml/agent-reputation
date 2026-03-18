@@ -1,6 +1,10 @@
 """Tests for scanner adapters — output parsing with fixture data."""
 
 import json
+import subprocess
+from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from agent_rep.models import Severity
 from agent_rep.scanners.aguara_local import AguaraLocalScanner
@@ -246,6 +250,37 @@ class TestMcpHoundParser:
     def test_parse_empty(self):
         scanner = McpHoundScanner()
         assert scanner.parse_output("{}") == []
+
+    @pytest.mark.asyncio
+    async def test_retries_on_rate_limit(self, tmp_path):
+        """MCPhound should retry with backoff when rate-limited."""
+        config_dir = tmp_path / "skill"
+        config_dir.mkdir()
+        (config_dir / "mcp-config.json").write_text('{"mcpServers": {}}')
+
+        rate_limited = subprocess.CompletedProcess(
+            args=[], returncode=1,
+            stdout="", stderr="Error: Rate limit exceeded",
+        )
+        success = subprocess.CompletedProcess(
+            args=[], returncode=0,
+            stdout=MCPHOUND_OUTPUT, stderr="",
+        )
+
+        scanner = McpHoundScanner()
+        call_count = 0
+
+        async def mock_run(skill_path, cmd):
+            nonlocal call_count
+            call_count += 1
+            return rate_limited if call_count <= 2 else success
+
+        with patch.object(scanner._sandbox, "run", side_effect=mock_run), \
+             patch("agent_rep.scanners.mcphound.asyncio.sleep", new_callable=AsyncMock):
+            result = await scanner.scan(config_dir, skill_id="test")
+
+        assert call_count == 3  # 2 rate-limited + 1 success
+        assert result.findings_count == 2
 
 
 class TestSnykParser:

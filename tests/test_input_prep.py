@@ -22,9 +22,15 @@ class TestPassthroughScanners:
         assert result == tmp_path
 
     @pytest.mark.asyncio
-    async def test_cisco_skill_passthrough(self, tmp_path):
+    async def test_cisco_skill_with_skill_md(self, tmp_path):
+        (tmp_path / "SKILL.md").write_text("---\nname: test\n---\n# Test")
         result = await prepare_for_scanner("cisco-skill", tmp_path, "test-skill")
         assert result == tmp_path
+
+    @pytest.mark.asyncio
+    async def test_cisco_skill_without_skill_md(self, tmp_path):
+        result = await prepare_for_scanner("cisco-skill", tmp_path, "test-skill")
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_snyk_passthrough(self, tmp_path):
@@ -63,10 +69,10 @@ async def get_weather(city: str, units: str = "celsius"):
         assert len(tools["tools"]) == 1
         assert tools["tools"][0]["name"] == "get_weather"
 
-    def test_no_tools_returns_skill_dir(self, tmp_path):
+    def test_no_tools_returns_none(self, tmp_path):
         # Empty dir, no tools.json, no Python files
         result = _prepare_cisco_mcp(tmp_path, "test-skill")
-        assert result == tmp_path
+        assert result is None
 
 
 class TestMcpHoundPrep:
@@ -81,12 +87,19 @@ class TestMcpHoundPrep:
         assert config["mcpServers"]["@example/server-a"]["command"] == "npx"
         assert config["mcpServers"]["@example/server-a"]["args"] == ["-y", "@example/server-a"]
 
-    def test_no_servers_passthrough(self, tmp_path):
+    def test_no_servers_returns_none(self, tmp_path):
         result = _prepare_mcphound(tmp_path, "test-skill", mcp_servers=[])
-        assert result == tmp_path
+        assert result is None
 
-    def test_none_servers_passthrough(self, tmp_path):
+    def test_none_servers_returns_none(self, tmp_path):
         result = _prepare_mcphound(tmp_path, "test-skill", mcp_servers=None)
+        assert result is None
+
+    def test_no_servers_but_existing_config(self, tmp_path):
+        """If mcp-config.json already exists in skill_dir, use it."""
+        config = {"mcpServers": {"test-server": {"command": "npx", "args": ["-y", "test-server"]}}}
+        (tmp_path / "mcp-config.json").write_text(json.dumps(config))
+        result = _prepare_mcphound(tmp_path, "test-skill", mcp_servers=[])
         assert result == tmp_path
 
 

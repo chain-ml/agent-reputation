@@ -12,7 +12,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # Scanners that need the source directory as-is
-_PASSTHROUGH_SCANNERS = {"aguara", "cisco-skill", "snyk"}
+_PASSTHROUGH_SCANNERS = {"aguara", "snyk"}
 
 
 async def prepare_for_scanner(
@@ -21,7 +21,7 @@ async def prepare_for_scanner(
     skill_id: str,
     *,
     mcp_servers: list[str] | None = None,
-) -> Path:
+) -> Path | None:
     """Prepare input for a specific scanner.
 
     For passthrough scanners, returns skill_dir unchanged.
@@ -34,8 +34,24 @@ async def prepare_for_scanner(
         mcp_servers: MCP server names from SKILL.md metadata.
 
     Returns:
-        Path to use as scanner input (may be skill_dir or a staging dir).
+        Path to use as scanner input (may be skill_dir or a staging dir),
+        or None if the required input files cannot be prepared.
     """
+    if scanner_name == "cisco-skill":
+        # cisco-skill requires SKILL.md in the scan directory.
+        # For skills.sh monorepos, we clone the repo root but the skill lives
+        # in a subdirectory — so SKILL.md won't be at the root. This is a
+        # known limitation; proper fix requires threading subdir paths through
+        # the fetch pipeline.
+        if not (skill_dir / "SKILL.md").exists():
+            logger.warning(
+                "No SKILL.md at repo root for %s — skipping cisco-skill "
+                "(skills.sh monorepo skills require subdir-aware fetching)",
+                skill_id,
+            )
+            return None
+        return skill_dir
+
     if scanner_name in _PASSTHROUGH_SCANNERS:
         return skill_dir
 
@@ -78,8 +94,12 @@ def _prepare_cisco_mcp(skill_dir: Path, skill_id: str) -> Path:
         (staging / "tools.json").write_text(json.dumps({"tools": tools}, indent=2))
         return staging
 
-    logger.info("Could not generate tools.json for %s, skipping cisco-mcp", skill_id)
-    return skill_dir
+    logger.warning(
+        "Could not generate tools.json for %s — skipping cisco-mcp "
+        "(no tools.json, @mcp.tool() decorators, or SKILL.md tool headers found at repo root)",
+        skill_id,
+    )
+    return None
 
 
 def _prepare_mcphound(
@@ -88,8 +108,11 @@ def _prepare_mcphound(
     """Generate mcp-config.json for mcphound scanner (Claude Desktop config format)."""
     servers = mcp_servers or []
     if not servers:
-        logger.info("No MCP servers for %s, passing through skill_dir", skill_id)
-        return skill_dir
+        # Check if the source dir already contains an mcp-config.json
+        if (skill_dir / "mcp-config.json").exists():
+            return skill_dir
+        logger.info("No MCP servers for %s, skipping mcphound", skill_id)
+        return None
 
     config = {
         "mcpServers": {

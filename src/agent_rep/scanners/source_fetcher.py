@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +40,11 @@ def _is_cache_fresh(path: Path, max_age_seconds: int = CACHE_MAX_AGE_SECONDS) ->
     return age < max_age_seconds
 
 
+def _normalize_clone_url(url: str) -> str:
+    """Convert deprecated git:// URLs to https:// (GitHub dropped git:// in 2022)."""
+    return re.sub(r"^git://github\.com/", "https://github.com/", url)
+
+
 async def fetch_skill_source(
     source_url: str,
     *,
@@ -48,6 +55,7 @@ async def fetch_skill_source(
 
     Reuses existing clone if <7 days old and not force.
     """
+    clone_url = _normalize_clone_url(source_url)
     dest = _cache_path(cache_dir, source_url)
 
     if not force and _is_cache_fresh(dest):
@@ -56,14 +64,12 @@ async def fetch_skill_source(
 
     # Clean existing dir if present
     if dest.exists():
-        import shutil
-
-        shutil.rmtree(dest)
+        shutil.rmtree(dest, ignore_errors=True)
 
     dest.mkdir(parents=True, exist_ok=True)
 
     proc = await asyncio.create_subprocess_exec(
-        "git", "clone", "--depth", "1", source_url, str(dest),
+        "git", "clone", "--depth", "1", clone_url, str(dest),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -83,7 +89,10 @@ async def fetch_batch(
     cache_dir: Path = DEFAULT_CACHE_DIR,
     max_parallel: int = 5,
 ) -> list[FetchedSkill]:
-    """Semaphore-bounded parallel clones.
+    """Semaphore-bounded parallel clones, deduplicating by URL.
+
+    Multiple skills may share the same source repo (e.g. monorepos).
+    We clone each unique URL only once and map all skills to the result.
 
     Args:
         skills: List of (skill_id, source_url) pairs.
@@ -96,22 +105,42 @@ async def fetch_batch(
     semaphore = asyncio.Semaphore(max_parallel)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    async def _fetch_one(skill_id: str, source_url: str) -> FetchedSkill | None:
-        async with semaphore:
-            try:
-                local_path = await fetch_skill_source(source_url, cache_dir=cache_dir)
-                return FetchedSkill(
-                    skill_id=skill_id,
-                    source_url=source_url,
-                    local_path=local_path,
-                )
-            except Exception:
-                logger.exception("Failed to fetch %s (%s)", skill_id, source_url)
-                return None
+    # Deduplicate: clone each URL only once, then map skills to results
+    url_to_skills: dict[str, list[str]] = {}
+    for skill_id, source_url in skills:
+        url_to_skills.setdefault(source_url, []).append(skill_id)
 
-    tasks = [_fetch_one(sid, url) for sid, url in skills]
-    results = await asyncio.gather(*tasks)
-    return [r for r in results if r is not None]
+    # Per-URL locks to prevent concurrent clones to the same destination
+    url_locks: dict[str, asyncio.Lock] = {url: asyncio.Lock() for url in url_to_skills}
+    url_results: dict[str, Path | None] = {}
+
+    async def _fetch_url(source_url: str) -> None:
+        async with semaphore:
+            async with url_locks[source_url]:
+                try:
+                    local_path = await fetch_skill_source(source_url, cache_dir=cache_dir)
+                    url_results[source_url] = local_path
+                except Exception:
+                    logger.exception("Failed to fetch %s", source_url)
+                    url_results[source_url] = None
+
+    tasks = [_fetch_url(url) for url in url_to_skills]
+    await asyncio.gather(*tasks)
+
+    # Build results: map each skill to its cloned repo
+    fetched: list[FetchedSkill] = []
+    for source_url, skill_ids in url_to_skills.items():
+        local_path = url_results.get(source_url)
+        if local_path is None:
+            continue
+        for skill_id in skill_ids:
+            fetched.append(FetchedSkill(
+                skill_id=skill_id,
+                source_url=source_url,
+                local_path=local_path,
+            ))
+
+    return fetched
 
 
 def cleanup_cache(cache_dir: Path = DEFAULT_CACHE_DIR, max_age_days: int = 30) -> int:

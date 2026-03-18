@@ -395,6 +395,8 @@ class ClawHubClient:
 
     source_id = "clawhub_metadata"
     source_type = DataSourceType.SCRAPE
+    convex_listing_url = "https://wry-manatee-359.convex.cloud/api/query"
+    convex_listing_path = "skills:listPublicPageV4"
     detail_concurrency = 2
     detail_retries = 3
     detail_retry_backoff_seconds = 1.0
@@ -421,6 +423,7 @@ class ClawHubClient:
         parsed = urlparse(url)
         self.origin = f"{parsed.scheme}://{parsed.netloc}"
         self._base_parsed_url = parsed
+        self._use_convex_listing = parsed.netloc == "clawhub.ai"
 
     def _detail_url(self, slug: str) -> str:
         return urljoin(self.origin, f"/api/v1/skills/{slug}")
@@ -435,12 +438,66 @@ class ClawHubClient:
             self._base_parsed_url._replace(query=urlencode(query))
         )
 
+    def _convex_listing_payload(self, cursor: str | None = None) -> dict[str, Any]:
+        query = dict(parse_qsl(self._base_parsed_url.query, keep_blank_values=True))
+        limit = int(query.get("limit", "200"))
+        sort = query.get("sort", "downloads")
+        direction = query.get("dir", "desc")
+        args: dict[str, Any] = {
+            "numItems": limit,
+            "sort": sort,
+            "dir": direction,
+            "highlightedOnly": False,
+            "nonSuspiciousOnly": False,
+        }
+        if cursor:
+            args["cursor"] = cursor
+        return {
+            "path": self.convex_listing_path,
+            "format": "convex_encoded_json",
+            "args": [args],
+        }
+
+    @staticmethod
+    def _normalize_convex_listing_item(item: dict[str, Any]) -> dict[str, Any]:
+        skill = dict(item.get("skill") or {})
+        latest_version = item.get("latestVersion")
+        if latest_version is not None:
+            skill["latestVersion"] = latest_version
+        owner_handle = item.get("ownerHandle")
+        if owner_handle:
+            skill["owner"] = {"handle": owner_handle}
+        return skill
+
     async def _fetch_listing_page(
         self,
         client: httpx.AsyncClient,
         *,
         cursor: str | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
+        if self._use_convex_listing:
+            response = await client.post(
+                self.convex_listing_url,
+                headers={"Content-Type": "application/json"},
+                json=self._convex_listing_payload(cursor),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            value = payload.get("value") if isinstance(payload, dict) else None
+            if not isinstance(value, dict):
+                raise ValueError("Unsupported ClawHub Convex listing payload")
+            page = value.get("page") or []
+            if not isinstance(page, list):
+                raise ValueError("Unsupported ClawHub Convex listing page payload")
+            items = [
+                self._normalize_convex_listing_item(item)
+                for item in page
+                if isinstance(item, dict)
+            ]
+            next_cursor = value.get("nextCursor")
+            has_more = bool(value.get("hasMore"))
+            return items, str(next_cursor) if has_more and next_cursor else None
+
         response = await client.get(
             self._listing_url(cursor),
             headers=_auth_headers(self.token),
@@ -979,7 +1036,11 @@ class GitHubReposClient:
     ) -> GitHubRepoMetadata:
         url = f"https://api.github.com/repos/{repo_full_name}"
         for attempt in range(1, self.retries + 1):
-            response = await client.get(url, headers=self._headers())
+            response = await client.get(
+                url,
+                headers=self._headers(),
+                follow_redirects=True,
+            )
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:

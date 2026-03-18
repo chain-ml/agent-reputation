@@ -9,10 +9,67 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from agent_rep.scanners.skill_parser import parse_skill_md
+
 logger = logging.getLogger(__name__)
 
 # Scanners that need the source directory as-is
 _PASSTHROUGH_SCANNERS = {"aguara", "snyk"}
+
+
+def _normalize_skill_token(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+
+def _skill_slug_from_id(skill_id: str) -> str | None:
+    if not skill_id.startswith("skills_sh:"):
+        return None
+    parts = skill_id.split(":", 1)[1].split("/")
+    if len(parts) < 3:
+        return None
+    return parts[-1]
+
+
+def _resolve_skills_sh_skill_dir(skill_dir: Path, skill_id: str) -> Path:
+    """Resolve a skills.sh monorepo root to the specific skill subdirectory."""
+    skill_slug = _skill_slug_from_id(skill_id)
+    if not skill_slug:
+        return skill_dir
+
+    normalized_slug = _normalize_skill_token(skill_slug)
+    root_skill_md = skill_dir / "SKILL.md"
+    if root_skill_md.exists():
+        metadata = parse_skill_md(skill_dir)
+        if metadata and metadata.name and _normalize_skill_token(metadata.name) == normalized_slug:
+            return skill_dir
+        if skill_dir.name == skill_slug:
+            return skill_dir
+
+    best_match: tuple[int, Path] | None = None
+    for candidate in skill_dir.rglob("SKILL.md"):
+        parent = candidate.parent
+        score = 0
+        if _normalize_skill_token(parent.name) == normalized_slug:
+            score += 3
+        if "skills" in parent.parts:
+            score += 2
+        metadata = parse_skill_md(parent)
+        if metadata and metadata.name and _normalize_skill_token(metadata.name) == normalized_slug:
+            score += 4
+        if score <= 0:
+            continue
+        if best_match is None or score > best_match[0]:
+            best_match = (score, parent)
+
+    if best_match is not None:
+        logger.info(
+            "Resolved %s to skills.sh subdir %s",
+            skill_id,
+            best_match[1],
+        )
+        return best_match[1]
+
+    return skill_dir
 
 
 async def prepare_for_scanner(
@@ -37,16 +94,12 @@ async def prepare_for_scanner(
         Path to use as scanner input (may be skill_dir or a staging dir),
         or None if the required input files cannot be prepared.
     """
+    skill_dir = _resolve_skills_sh_skill_dir(skill_dir, skill_id)
+
     if scanner_name == "cisco-skill":
-        # cisco-skill requires SKILL.md in the scan directory.
-        # For skills.sh monorepos, we clone the repo root but the skill lives
-        # in a subdirectory — so SKILL.md won't be at the root. This is a
-        # known limitation; proper fix requires threading subdir paths through
-        # the fetch pipeline.
         if not (skill_dir / "SKILL.md").exists():
             logger.warning(
-                "No SKILL.md at repo root for %s — skipping cisco-skill "
-                "(skills.sh monorepo skills require subdir-aware fetching)",
+                "No SKILL.md found for %s — skipping cisco-skill",
                 skill_id,
             )
             return None
@@ -96,7 +149,7 @@ def _prepare_cisco_mcp(skill_dir: Path, skill_id: str) -> Path:
 
     logger.warning(
         "Could not generate tools.json for %s — skipping cisco-mcp "
-        "(no tools.json, @mcp.tool() decorators, or SKILL.md tool headers found at repo root)",
+        "(no tools.json, @mcp.tool() decorators, or SKILL.md tool headers found)",
         skill_id,
     )
     return None

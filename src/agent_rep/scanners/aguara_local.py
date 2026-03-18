@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
 
@@ -40,6 +41,7 @@ AGUARA_SEVERITY_INT_MAP = {
     1: Severity.LOW,
     0: Severity.LOW,
 }
+AGUARA_SCAN_TIMEOUT_SECONDS = int(os.environ.get("AGUARA_SCAN_TIMEOUT_SECONDS", "90"))
 
 
 class AguaraLocalScanner(BaseScanner):
@@ -57,13 +59,14 @@ class AguaraLocalScanner(BaseScanner):
     def risk_layer(self) -> RiskLayer:
         return RiskLayer.L3_ORCHESTRATION
 
-    def __init__(self, *, use_nsjail: bool | None = None):
+    def __init__(self, *, use_nsjail: bool | None = None, timeout: int | None = None):
         if use_nsjail is None:
             self._use_nsjail = shutil.which("nsjail") is not None
         else:
             self._use_nsjail = use_nsjail
 
-        self._sandbox = DockerSandbox(image=AGUARA_IMAGE)
+        self.timeout = timeout or AGUARA_SCAN_TIMEOUT_SECONDS
+        self._sandbox = DockerSandbox(image=AGUARA_IMAGE, timeout=self.timeout)
 
     async def scan(self, skill_path: Path, *, skill_id: str | None = None) -> ScanResult:
         """Run Aguara on a skill directory."""
@@ -106,7 +109,7 @@ class AguaraLocalScanner(BaseScanner):
             "--mode", "o",
             "--chroot", "/",
             "--rlimit_as", "512",
-            "--time_limit", "30",
+            "--time_limit", str(self.timeout),
             "-R", f"{skill_path}:/skill",
             "--", aguara_bin, "scan", "--format", "json", "/skill",
         ]
@@ -116,7 +119,7 @@ class AguaraLocalScanner(BaseScanner):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
 
         import subprocess
         return subprocess.CompletedProcess(

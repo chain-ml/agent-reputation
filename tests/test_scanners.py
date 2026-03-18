@@ -148,6 +148,10 @@ SNYK_OUTPUT = json.dumps({
 
 
 class TestAguaraParser:
+    def test_default_timeout_budget(self):
+        scanner = AguaraLocalScanner(use_nsjail=False)
+        assert scanner.timeout == 90
+
     def test_parse_findings(self):
         scanner = AguaraLocalScanner(use_nsjail=False)
         findings = scanner.parse_output(AGUARA_OUTPUT)

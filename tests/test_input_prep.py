@@ -11,6 +11,7 @@ from agent_rep.scanners.input_prep import (
     _extract_tools_from_skill_md,
     _prepare_cisco_mcp,
     _prepare_mcphound,
+    _resolve_skills_sh_skill_dir,
     prepare_for_scanner,
 )
 
@@ -31,6 +32,19 @@ class TestPassthroughScanners:
     async def test_cisco_skill_without_skill_md(self, tmp_path):
         result = await prepare_for_scanner("cisco-skill", tmp_path, "test-skill")
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_cisco_skill_resolves_skills_sh_subdir(self, tmp_path):
+        skill_subdir = tmp_path / "skills" / "seo"
+        skill_subdir.mkdir(parents=True)
+        (skill_subdir / "SKILL.md").write_text("---\nname: seo\n---\n# SEO")
+
+        result = await prepare_for_scanner(
+            "cisco-skill",
+            tmp_path,
+            "skills_sh:addyosmani/web-quality-skills/seo",
+        )
+        assert result == skill_subdir
 
     @pytest.mark.asyncio
     async def test_snyk_passthrough(self, tmp_path):
@@ -73,6 +87,21 @@ async def get_weather(city: str, units: str = "celsius"):
         # Empty dir, no tools.json, no Python files
         result = _prepare_cisco_mcp(tmp_path, "test-skill")
         assert result is None
+
+    def test_cisco_mcp_resolves_skills_sh_subdir(self, tmp_path):
+        skill_subdir = tmp_path / "skills" / "skill-a"
+        skill_subdir.mkdir(parents=True)
+        (skill_subdir / "SKILL.md").write_text("---\nname: skill-a\n---\n## Tool: demo")
+
+        staging = _prepare_cisco_mcp(
+            _resolve_skills_sh_skill_dir(
+                tmp_path,
+                "skills_sh:org/repo/skill-a",
+            ),
+            "skills_sh:org/repo/skill-a",
+        )
+        assert staging is not None
+        assert (staging / "tools.json").exists()
 
 
 class TestMcpHoundPrep:

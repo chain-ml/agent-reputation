@@ -355,8 +355,8 @@ async def _run_scan_for_entries(
         if prep_skipped:
             console.print(
                 f"[yellow]  ⚠ {scanner_name}: skipped {prep_skipped} skill(s) "
-                f"during input prep (missing required files at repo root — "
-                f"skills.sh monorepo subdirs not yet supported)[/yellow]"
+                f"during input prep (missing scanner-specific files after "
+                f"best-effort skills.sh subdir resolution)[/yellow]"
             )
 
         if not scanner_manifest:

@@ -25,6 +25,9 @@ cp .env.example .env             # edit with your DATABASE_URL, API tokens
 uv run agent-rep check <skill-name>
 ```
 
+For the end-to-end live pipeline, use
+[`docs/live_test_playbook.md`](docs/live_test_playbook.md).
+
 ### Quick Start - Docker Postgres
 
 Use this path if you do not have local Postgres client tools such as `createdb` or `psql`.
@@ -74,6 +77,10 @@ incremental test runs before scaling up to a full ingest. The ClawHub detail
 freshness window helps avoid refetching owner/detail pages on repeated runs,
 while the detail-skill cap and low concurrency are the main levers for keeping
 the first large run under rate limits.
+
+For the full live sequence, including source probing, ingest, enrichment,
+ranking, scanning, and signal reporting, see
+[`docs/live_test_playbook.md`](docs/live_test_playbook.md).
 
 To stop and remove the container later:
 

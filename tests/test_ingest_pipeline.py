@@ -1112,12 +1112,12 @@ async def test_build_skills_sh_signal_report_marks_combined_only_items() -> None
 
     assert report.combined_only_count == 1
     assert report.aggregated_unique_count == 1
-    assert report.disagreement_count == 0
+    assert report.disagreement_count == 1
     assert report.rows[0].skill_id == "skills_sh:weak/consensus/skill"
     assert report.rows[0].requires_combined_signals is True
     assert report.rows[0].single_source_hits == []
     assert report.rows[0].could_single_source_find is False
-    assert report.rows[0].scanner_disagreement is False
+    assert report.rows[0].scanner_disagreement is True
 
 
 @pytest.mark.asyncio

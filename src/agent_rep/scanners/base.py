@@ -209,6 +209,7 @@ async def scan_batch(
     pool: asyncpg.Pool,
     *,
     max_parallel: int = 20,
+    max_age_days: int = 7,
     on_progress: Callable[[str, str, int, int], None] | None = None,
 ) -> list[ScanResult]:
     """Run a scanner across a batch of skills with bounded parallelism.
@@ -222,6 +223,7 @@ async def scan_batch(
             connection, since asyncpg connections are not safe for concurrent
             in-flight operations.
         max_parallel: Maximum concurrent scans.
+        max_age_days: Skip scans newer than this many days.
         on_progress: Optional callback(skill_id, status, completed, total).
             status is one of "stored", "skipped", "failed".
             Only called on terminal outcomes (not on scan start).
@@ -242,7 +244,12 @@ async def scan_batch(
     async def _scan_one(skill_id: str, skill_path: Path) -> ScanResult | None:
         async with pool.acquire() as conn:
             # Skip if recently scanned
-            if not await needs_scan(conn, skill_id, scanner.scanner_name):
+            if not await needs_scan(
+                conn,
+                skill_id,
+                scanner.scanner_name,
+                max_age_days=max_age_days,
+            ):
                 logger.info("Skipping %s (recently scanned by %s)", skill_id, scanner.scanner_name)
                 await _report(skill_id, "skipped")
                 return None

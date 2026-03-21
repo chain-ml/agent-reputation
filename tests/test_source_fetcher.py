@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+from zipfile import ZipFile
 
 import pytest
 
 from agent_rep.scanners.source_fetcher import (
     FetchedSkill,
     _cache_path,
+    _clawhub_download_url,
+    _fetch_key,
     _is_cache_fresh,
+    _is_clawhub_skill_url,
     _normalize_clone_url,
     _url_hash,
     cleanup_cache,
@@ -41,6 +47,27 @@ class TestNormalizeCloneUrl:
 
     def test_non_github_git_protocol_unchanged(self):
         assert _normalize_clone_url("git://gitlab.com/org/repo") == "git://gitlab.com/org/repo"
+
+
+class TestClawHubHelpers:
+    def test_identifies_clawhub_skill_urls(self):
+        assert _is_clawhub_skill_url("https://clawhub.ai/skills/openclaw-skill-vetter")
+        assert not _is_clawhub_skill_url("https://github.com/openclaw/clawhub")
+
+    def test_builds_clawhub_download_url(self):
+        assert (
+            _clawhub_download_url(
+                "https://clawhub.ai/skills/openclaw-skill-vetter",
+                "clawhub:openclaw-skill-vetter@1.0.0",
+            )
+            == "https://clawhub.ai/api/v1/download?slug=openclaw-skill-vetter&version=1.0.0"
+        )
+
+    def test_fetch_key_uses_versioned_download_url_for_clawhub(self):
+        assert _fetch_key(
+            "https://clawhub.ai/skills/openclaw-skill-vetter",
+            "clawhub:openclaw-skill-vetter@1.0.0",
+        ) == "https://clawhub.ai/api/v1/download?slug=openclaw-skill-vetter&version=1.0.0"
 
 
 class TestCacheFreshness:
@@ -133,6 +160,40 @@ class TestFetchSkillSource:
 
         mock_exec.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_downloads_and_extracts_clawhub_archive(self, tmp_path):
+        archive_bytes = io.BytesIO()
+        with ZipFile(archive_bytes, "w") as zf:
+            zf.writestr("package/SKILL.md", "---\nname: test\n---\n# Test")
+            zf.writestr("package/README.md", "# Readme")
+
+        mock_response = MagicMock()
+        mock_response.content = archive_bytes.getvalue()
+        mock_response.raise_for_status.return_value = None
+
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_response
+        mock_client_cm = AsyncMock()
+        mock_client_cm.__aenter__.return_value = mock_client
+        mock_client_cm.__aexit__.return_value = False
+
+        with patch(
+            "agent_rep.scanners.source_fetcher.httpx.AsyncClient",
+            return_value=mock_client_cm,
+        ):
+            result = await fetch_skill_source(
+                "https://clawhub.ai/skills/openclaw-skill-vetter",
+                cache_dir=tmp_path,
+                skill_id="clawhub:openclaw-skill-vetter@1.0.0",
+            )
+
+        assert result == _cache_path(
+            tmp_path,
+            "https://clawhub.ai/api/v1/download?slug=openclaw-skill-vetter&version=1.0.0",
+        )
+        assert (result / "SKILL.md").exists()
+        assert (result / "README.md").exists()
+
 
 class TestFetchBatch:
     @pytest.mark.asyncio
@@ -140,7 +201,7 @@ class TestFetchBatch:
         skills = [("skill1", "https://github.com/test/repo1"),
                   ("skill2", "https://github.com/test/repo2")]
 
-        async def _mock_fetch(url, *, cache_dir, force=False):
+        async def _mock_fetch(url, *, cache_dir, skill_id=None, force=False):
             dest = _cache_path(cache_dir, url)
             dest.mkdir(parents=True, exist_ok=True)
             return dest
@@ -161,7 +222,7 @@ class TestFetchBatch:
 
         call_count = 0
 
-        async def _mock_fetch(url, *, cache_dir, force=False):
+        async def _mock_fetch(url, *, cache_dir, skill_id=None, force=False):
             nonlocal call_count
             call_count += 1
             if "bad-repo" in url:
@@ -190,7 +251,7 @@ class TestFetchBatch:
 
         fetch_count = 0
 
-        async def _mock_fetch(url, *, cache_dir, force=False):
+        async def _mock_fetch(url, *, cache_dir, skill_id=None, force=False):
             nonlocal fetch_count
             fetch_count += 1
             dest = _cache_path(cache_dir, url)
@@ -206,6 +267,58 @@ class TestFetchBatch:
         assert {r.skill_id for r in results} == {"skill1", "skill2", "skill3"}
         # All point to the same local path
         assert len({r.local_path for r in results}) == 1
+
+    @pytest.mark.asyncio
+    async def test_batch_deduplicates_clawhub_versions_by_download_key(self, tmp_path):
+        skills = [
+            ("clawhub:skill-a@1.0.0", "https://clawhub.ai/skills/skill-a"),
+            ("clawhub:skill-a@1.0.0", "https://clawhub.ai/skills/skill-a"),
+            ("clawhub:skill-a@2.0.0", "https://clawhub.ai/skills/skill-a"),
+        ]
+
+        fetch_calls = []
+
+        async def _mock_fetch(url, *, cache_dir, skill_id=None, force=False):
+            fetch_calls.append((url, skill_id))
+            dest = _cache_path(cache_dir, _fetch_key(url, skill_id))
+            dest.mkdir(parents=True, exist_ok=True)
+            return dest
+
+        with patch("agent_rep.scanners.source_fetcher.fetch_skill_source", side_effect=_mock_fetch):
+            results = await fetch_batch(skills, cache_dir=tmp_path)
+
+        assert len(fetch_calls) == 2
+        assert {call[1] for call in fetch_calls} == {
+            "clawhub:skill-a@1.0.0",
+            "clawhub:skill-a@2.0.0",
+        }
+        assert len(results) == 3
+
+    @pytest.mark.asyncio
+    async def test_batch_limits_parallel_clawhub_downloads(self, tmp_path):
+        skills = [
+            (f"clawhub:skill-{idx}@1.0.0", f"https://clawhub.ai/skills/skill-{idx}")
+            for idx in range(4)
+        ]
+
+        active = 0
+        peak = 0
+
+        async def _mock_fetch(url, *, cache_dir, skill_id=None, force=False):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            dest = _cache_path(cache_dir, _fetch_key(url, skill_id))
+            dest.mkdir(parents=True, exist_ok=True)
+            active -= 1
+            return dest
+
+        with patch("agent_rep.scanners.source_fetcher.fetch_skill_source", side_effect=_mock_fetch):
+            results = await fetch_batch(skills, cache_dir=tmp_path, max_parallel=5)
+
+        assert len(results) == 4
+        assert peak == 2
 
 
 class TestCleanupCache:

@@ -319,6 +319,40 @@ class TestScanBatchConcurrency:
 
         assert len(results) == 0  # all skipped
 
+    @pytest.mark.asyncio
+    async def test_batch_respects_custom_max_age_days(self):
+        """scan_batch should pass max_age_days through to needs_scan."""
+        seen_args: list[tuple[str, str, int]] = []
+
+        @asynccontextmanager
+        async def mock_acquire():
+            conn = AsyncMock()
+
+            async def _fetchval_side_effect(query, *args):
+                if len(args) == 3:
+                    skill_id, scanner_name, max_age_days = args
+                    seen_args.append((skill_id, scanner_name, max_age_days))
+                    return None
+                return 1
+
+            conn.fetchval.side_effect = _fetchval_side_effect
+            yield conn
+
+        pool = AsyncMock()
+        pool.acquire = mock_acquire
+
+        scanner = FakeScanner()
+        manifest = [("clawhub:a@1", Path("/tmp/a"))]
+        await scan_batch(
+            manifest,
+            scanner,
+            pool,
+            max_age_days=0,
+        )
+
+        assert seen_args
+        assert seen_args[0] == ("clawhub:a@1", scanner.scanner_name, 0)
+
 
 class TestScanStoreCheckRoundTrip:
     """Test the conceptual round-trip: scan produces data that check can display."""

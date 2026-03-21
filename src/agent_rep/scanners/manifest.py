@@ -16,6 +16,7 @@ class ManifestEntry:
     source_url: str
     local_path: Path | None = None
     mcp_servers: list[str] | None = field(default=None)
+    developer_github: str | None = None
 
 
 async def build_manifest(
@@ -54,6 +55,7 @@ async def build_manifest(
                 skill_id=row["id"],
                 source_url=row["source_url"],
                 mcp_servers=mcp_servers,
+                developer_github=row.get("developer_github"),
             )
         )
     return entries

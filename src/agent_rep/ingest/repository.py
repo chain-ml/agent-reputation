@@ -25,6 +25,11 @@ SINGLE_SOURCE_SCANNERS = (
     "skills_sh_gen",
     "skills_sh_socket",
     "skills_sh_snyk",
+    "aguara",
+    "cisco-skill",
+    "cisco-mcp",
+    "mcphound",
+    "snyk-agent-scan",
 )
 
 

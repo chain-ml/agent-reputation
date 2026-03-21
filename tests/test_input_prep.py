@@ -11,6 +11,7 @@ from agent_rep.scanners.input_prep import (
     _extract_tools_from_skill_md,
     _prepare_cisco_mcp,
     _prepare_mcphound,
+    _prepare_snyk,
     _resolve_skills_sh_skill_dir,
     prepare_for_scanner,
 )
@@ -47,9 +48,51 @@ class TestPassthroughScanners:
         assert result == skill_subdir
 
     @pytest.mark.asyncio
-    async def test_snyk_passthrough(self, tmp_path):
+    async def test_snyk_uses_root_when_target_file_exists(self, tmp_path):
+        (tmp_path / "package.json").write_text("{}")
         result = await prepare_for_scanner("snyk", tmp_path, "test-skill")
         assert result == tmp_path
+
+    @pytest.mark.asyncio
+    async def test_snyk_resolves_nested_target_dir(self, tmp_path):
+        nested = tmp_path / "packages" / "app"
+        nested.mkdir(parents=True)
+        (nested / "package-lock.json").write_text("{}")
+
+        result = await prepare_for_scanner("snyk", tmp_path, "test-skill")
+        assert result == nested
+
+    @pytest.mark.asyncio
+    async def test_snyk_returns_none_without_supported_targets(self, tmp_path):
+        (tmp_path / "SKILL.md").write_text("# Skill")
+        result = await prepare_for_scanner("snyk", tmp_path, "test-skill")
+        assert result is None
+
+    def test_resolve_skills_sh_prefers_canonical_skills_dir(self, tmp_path):
+        docs_skill = tmp_path / "docs" / "ko-KR" / "skills" / "backend-patterns"
+        docs_skill.mkdir(parents=True)
+        (docs_skill / "SKILL.md").write_text("---\nname: backend-patterns\n---\n# Localized")
+
+        canonical_skill = tmp_path / "skills" / "backend-patterns"
+        canonical_skill.mkdir(parents=True)
+        (canonical_skill / "SKILL.md").write_text("---\nname: backend-patterns\n---\n# Canonical")
+
+        resolved = _resolve_skills_sh_skill_dir(
+            tmp_path,
+            "skills_sh:org/repo/backend-patterns",
+        )
+        assert resolved == canonical_skill
+
+    def test_resolve_skills_sh_does_not_pick_unrelated_nested_skill(self, tmp_path):
+        unrelated = tmp_path / "codex-overrides" / "skills" / "dispatching-parallel-agents"
+        unrelated.mkdir(parents=True)
+        (unrelated / "SKILL.md").write_text("---\nname: dispatching-parallel-agents\n---\n# Other")
+
+        resolved = _resolve_skills_sh_skill_dir(
+            tmp_path,
+            "skills_sh:org/repo/react-best-practices",
+        )
+        assert resolved == tmp_path
 
 
 class TestCiscoMcpPrep:
@@ -60,9 +103,22 @@ class TestCiscoMcpPrep:
         staging = _prepare_cisco_mcp(tmp_path, "test-skill")
         assert staging != tmp_path
         assert (staging / "tools.json").exists()
-
         loaded = json.loads((staging / "tools.json").read_text())
         assert loaded == tools_data
+
+
+class TestSnykPrep:
+    def test_prefers_lockfile_over_package_json(self, tmp_path):
+        package_only = tmp_path / "examples" / "demo"
+        package_only.mkdir(parents=True)
+        (package_only / "package.json").write_text("{}")
+
+        lockfile_dir = tmp_path / "packages" / "app"
+        lockfile_dir.mkdir(parents=True)
+        (lockfile_dir / "pnpm-lock.yaml").write_text("lockfileVersion: 9.0")
+
+        resolved = _prepare_snyk(tmp_path, "test-skill")
+        assert resolved == lockfile_dir
 
     def test_extract_from_python(self, tmp_path):
         py_code = '''

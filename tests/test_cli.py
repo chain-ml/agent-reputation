@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from agent_rep.analysis.experiment import Week2ExperimentReport
 from agent_rep.analysis.metrics import BinaryMetrics
-from agent_rep.cli import _normalize_git_source_url, main
+from agent_rep.cli import _is_fetchable_source_url, _normalize_git_source_url, main
 from agent_rep.ingest.base import DataSourceCheck, DataSourceStatus, DataSourceType
 from agent_rep.ingest.repository import (
     HoldoutCandidate,
@@ -131,6 +131,11 @@ def test_normalize_git_source_url_handles_repo_subpaths() -> None:
         _normalize_git_source_url("https://skills.sh/vercel-labs/agent-browser/agent-browser")
         == "https://github.com/vercel-labs/agent-browser"
     )
+
+
+def test_is_fetchable_source_url_accepts_clawhub_skill_pages() -> None:
+    assert _is_fetchable_source_url("https://clawhub.ai/skills/openclaw-skill-vetter")
+    assert not _is_fetchable_source_url("https://github.com/openclaw/clawhub")
 
 
 class TestExportCommand:
@@ -836,11 +841,21 @@ class TestHoldoutCommands:
                 "skills_sh_gen": 25,
                 "skills_sh_socket": 25,
                 "skills_sh_snyk": 25,
+                "aguara": 10,
+                "cisco-skill": 5,
+                "cisco-mcp": 3,
+                "mcphound": 2,
+                "snyk-agent-scan": 4,
             },
             single_source_overlap_counts={
                 "skills_sh_gen": 8,
                 "skills_sh_socket": 6,
                 "skills_sh_snyk": 5,
+                "aguara": 4,
+                "cisco-skill": 2,
+                "cisco-mcp": 1,
+                "mcphound": 1,
+                "snyk-agent-scan": 2,
             },
             rows=[
                 SkillsShSignalReportRow(

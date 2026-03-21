@@ -106,6 +106,7 @@ class FakeEntry:
     skill_id: str
     source_url: str
     mcp_servers: list[str] | None = field(default=None)
+    developer_github: str | None = None
 
 
 class TestResolveSourceUrls:
@@ -166,6 +167,118 @@ class TestResolveSourceUrls:
 
         assert resolved == {}
         mock_client.get.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_github_owner_repo_for_clawhub(self):
+        entries = [
+            FakeEntry(
+                skill_id="clawhub:agent-autonomy-kit@1.0.0",
+                source_url="https://clawhub.ai/skills/agent-autonomy-kit",
+                developer_github="octocat",
+            ),
+        ]
+
+        async def mock_get(url, **kwargs):
+            resp = MagicMock()
+            if "registry.npmjs.org" in url:
+                resp.status_code = 404
+                return resp
+            if url == "https://api.github.com/repos/octocat/agent-autonomy-kit":
+                resp.status_code = 200
+                resp.json.return_value = {"full_name": "octocat/agent-autonomy-kit"}
+                return resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("agent_rep.scanners.url_resolver.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.get.side_effect = mock_get
+            mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            resolved = await resolve_source_urls(entries)
+
+        assert resolved == {
+            "clawhub:agent-autonomy-kit@1.0.0": "https://github.com/octocat/agent-autonomy-kit"
+        }
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_github_owner_search_for_clawhub(self):
+        entries = [
+            FakeEntry(
+                skill_id="clawhub:session-logs@1.0.0",
+                source_url="https://clawhub.ai/skills/session-logs",
+                developer_github="octocat",
+            ),
+        ]
+
+        async def mock_get(url, **kwargs):
+            resp = MagicMock()
+            if "registry.npmjs.org" in url:
+                resp.status_code = 404
+                return resp
+            if url == "https://api.github.com/repos/octocat/session-logs":
+                resp.status_code = 404
+                return resp
+            if url == "https://api.github.com/search/repositories":
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "items": [
+                        {"full_name": "octocat/session-logs-app"},
+                        {"full_name": "octocat/completely-different"},
+                    ]
+                }
+                return resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("agent_rep.scanners.url_resolver.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.get.side_effect = mock_get
+            mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            resolved = await resolve_source_urls(entries)
+
+        assert resolved == {
+            "clawhub:session-logs@1.0.0": "https://github.com/octocat/session-logs-app"
+        }
+
+    @pytest.mark.asyncio
+    async def test_rejects_low_confidence_github_owner_search_matches(self):
+        entries = [
+            FakeEntry(
+                skill_id="clawhub:memory-hygiene@1.0.0",
+                source_url="https://clawhub.ai/skills/memory-hygiene",
+                developer_github="octocat",
+            ),
+        ]
+
+        async def mock_get(url, **kwargs):
+            resp = MagicMock()
+            if "registry.npmjs.org" in url:
+                resp.status_code = 404
+                return resp
+            if url == "https://api.github.com/repos/octocat/memory-hygiene":
+                resp.status_code = 404
+                return resp
+            if url == "https://api.github.com/search/repositories":
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "items": [
+                        {"full_name": "octocat/openclaw-skills-security"},
+                    ]
+                }
+                return resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("agent_rep.scanners.url_resolver.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.get.side_effect = mock_get
+            mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            resolved = await resolve_source_urls(entries)
+
+        assert resolved == {}
 
     @pytest.mark.asyncio
     async def test_empty_entries(self):

@@ -163,6 +163,12 @@ def _normalize_git_source_url(url: str | None) -> str | None:
     return None
 
 
+def _is_fetchable_source_url(url: str | None) -> bool:
+    from agent_rep.scanners.source_fetcher import _is_clawhub_skill_url
+
+    return bool(url) and _is_clawhub_skill_url(url)
+
+
 def _split_logins(raw: tuple[str, ...]) -> tuple[str, ...]:
     if raw:
         return tuple(login for item in raw for login in item.split(",") if login.strip())
@@ -182,6 +188,7 @@ async def _run_scan_for_entries(
     parallel: int,
     cache_dir: Path,
     dry_run: bool,
+    max_scan_age_days: int = 7,
 ) -> None:
     from rich.progress import Progress
 
@@ -227,10 +234,13 @@ async def _run_scan_for_entries(
     non_git_entries = []
     for entry in manifest_list:
         normalized_url = _normalize_git_source_url(entry.source_url)
-        if normalized_url is None:
-            non_git_entries.append(entry)
+        if normalized_url is not None:
+            skills_to_fetch.append((entry.skill_id, normalized_url))
             continue
-        skills_to_fetch.append((entry.skill_id, normalized_url))
+        if _is_fetchable_source_url(entry.source_url):
+            skills_to_fetch.append((entry.skill_id, entry.source_url))
+            continue
+        non_git_entries.append(entry)
 
     has_metadata_scanners = any(s in _METADATA_ONLY_SCANNERS for s in scanner_names)
 
@@ -242,7 +252,9 @@ async def _run_scan_for_entries(
             f"Resolving {len(non_git_entries)} non-git URL(s) via npm registry..."
         )
         resolved = await resolve_source_urls(
-            non_git_entries, max_parallel=parallel
+            non_git_entries,
+            max_parallel=parallel,
+            github_token=os.environ.get("GITHUB_TOKEN"),
         )
         if resolved:
             console.print(
@@ -355,8 +367,8 @@ async def _run_scan_for_entries(
         if prep_skipped:
             console.print(
                 f"[yellow]  ⚠ {scanner_name}: skipped {prep_skipped} skill(s) "
-                f"during input prep (missing required files at repo root — "
-                f"skills.sh monorepo subdirs not yet supported)[/yellow]"
+                f"during input prep (missing scanner-specific files after "
+                f"best-effort skills.sh subdir resolution)[/yellow]"
             )
 
         if not scanner_manifest:
@@ -393,6 +405,7 @@ async def _run_scan_for_entries(
                 scanner_instance,
                 pool,
                 max_parallel=scanner_parallel,
+                max_age_days=max_scan_age_days,
                 on_progress=_on_progress,
             )
 
@@ -1605,6 +1618,7 @@ def scan_emerging(
                         skill_id=candidate.skill_id,
                         source_url=resolved_url or candidate.source_url,
                         mcp_servers=getattr(candidate, "mcp_servers", None),
+                        developer_github=getattr(candidate, "developer_github", None),
                     )
                 )
 
@@ -1633,6 +1647,7 @@ def scan_emerging(
                 parallel=parallel,
                 cache_dir=cache,
                 dry_run=dry_run,
+                max_scan_age_days=max_scan_age_days,
             )
         finally:
             await pool.close()

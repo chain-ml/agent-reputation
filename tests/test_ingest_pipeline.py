@@ -1112,12 +1112,12 @@ async def test_build_skills_sh_signal_report_marks_combined_only_items() -> None
 
     assert report.combined_only_count == 1
     assert report.aggregated_unique_count == 1
-    assert report.disagreement_count == 0
+    assert report.disagreement_count == 1
     assert report.rows[0].skill_id == "skills_sh:weak/consensus/skill"
     assert report.rows[0].requires_combined_signals is True
     assert report.rows[0].single_source_hits == []
     assert report.rows[0].could_single_source_find is False
-    assert report.rows[0].scanner_disagreement is False
+    assert report.rows[0].scanner_disagreement is True
 
 
 @pytest.mark.asyncio
@@ -1239,6 +1239,56 @@ async def test_ingest_github_repositories_for_skills_fetches_and_persists_repo_m
     assert result.repos_requested == 1
     assert result.repos_updated == 1
     assert any("INSERT INTO github_repos" in sql for sql, _ in conn.executed)
+
+
+@pytest.mark.asyncio
+async def test_ingest_github_repositories_for_skills_follows_repo_redirects() -> None:
+    conn = SequencedFetchConnection(
+        responses=[
+            [{"source_url": "https://skills.sh/old-owner/old-repo/skill-a"}],
+            [],
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/old-owner/old-repo":
+            return httpx.Response(
+                301,
+                headers={"Location": "https://api.github.com/repos/new-owner/new-repo"},
+            )
+        if request.url.path == "/repos/new-owner/new-repo":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "new-owner/new-repo",
+                    "stargazers_count": 10,
+                    "forks_count": 2,
+                    "subscribers_count": 1,
+                    "archived": False,
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2026-03-01T00:00:00Z",
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+        result = await ingest_github_repositories_for_skills(
+            conn,
+            token="secret",
+            registry="skills_sh",
+            only_missing=True,
+            limit=20,
+            client=client,
+        )
+
+    assert result.repos_requested == 1
+    assert result.repos_updated == 1
+    assert any(
+        args[0] == "new-owner/new-repo"
+        for sql, args in conn.executed
+        if "INSERT INTO github_repos" in sql
+    )
 
 
 @pytest.mark.asyncio
@@ -1751,6 +1801,80 @@ async def test_fetch_public_api_batches_tolerates_clawhub_detail_rate_limits(
     assert [batch.source_check.source_id for batch in batches] == ["clawhub_metadata"]
     assert batches[0].skills[0].id == "clawhub:rate-limited-skill@1.0.0"
     assert batches[0].skills[0].developer_github is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_public_api_batches_uses_convex_listing_for_live_clawhub_urls() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "wry-manatee-359.convex.cloud" and request.url.path == "/api/query":
+            assert request.method == "POST"
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["path"] == "skills:listPublicPageV4"
+            assert payload["args"] == [
+                {
+                    "numItems": 2,
+                    "sort": "downloads",
+                    "dir": "desc",
+                    "highlightedOnly": False,
+                    "nonSuspiciousOnly": False,
+                }
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "value": {
+                        "page": [
+                            {
+                                "skill": {
+                                    "slug": "self-improving-agent",
+                                    "displayName": "Self Improving Agent",
+                                    "summary": "Learns things",
+                                    "stats": {"downloads": 123, "stars": 5},
+                                },
+                                "latestVersion": {"version": "1.2.3"},
+                                "ownerHandle": "octocat",
+                            },
+                            {
+                                "skill": {
+                                    "slug": "find-skills",
+                                    "displayName": "Find Skills",
+                                    "summary": "Discovers skills",
+                                },
+                                "latestVersion": {"version": "0.1.0"},
+                            },
+                        ],
+                        "hasMore": False,
+                        "nextCursor": None,
+                    },
+                },
+            )
+        if (
+            request.url.host == "clawhub.ai"
+            and request.url.path == "/api/v1/skills/self-improving-agent"
+        ):
+            return httpx.Response(
+                200,
+                json={"skill": {"slug": "self-improving-agent"}, "owner": {"handle": "octocat"}},
+            )
+        if request.url.host == "clawhub.ai" and request.url.path == "/api/v1/skills/find-skills":
+            return httpx.Response(
+                200,
+                json={"skill": {"slug": "find-skills"}, "owner": {"handle": "hubot"}},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    config = PublicApiConfig(clawhub_url="https://clawhub.ai/skills?limit=2&sort=downloads")
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        batches = await fetch_public_api_batches(config, client=client)
+
+    assert [batch.source_check.source_id for batch in batches] == ["clawhub_metadata"]
+    assert [skill.id for skill in batches[0].skills] == [
+        "clawhub:self-improving-agent@1.2.3",
+        "clawhub:find-skills@0.1.0",
+    ]
+    assert [skill.developer_github for skill in batches[0].skills] == ["octocat", "hubot"]
 
 
 @pytest.mark.asyncio

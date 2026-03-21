@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from difflib import SequenceMatcher
 
@@ -209,6 +208,7 @@ async def resolve_source_urls(
     entries: list,
     *,
     max_parallel: int = 10,
+    github_token: str | None = None,
 ) -> dict[str, str]:
     """Resolve non-git source URLs to git-cloneable URLs via npm registry.
 
@@ -221,8 +221,6 @@ async def resolve_source_urls(
     """
     semaphore = asyncio.Semaphore(max_parallel)
     resolved: dict[str, str] = {}
-    github_token = os.environ.get("GITHUB_TOKEN")
-
     async def _resolve_one(
         entry,
         package_name: str,

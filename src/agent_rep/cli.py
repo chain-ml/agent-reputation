@@ -164,11 +164,9 @@ def _normalize_git_source_url(url: str | None) -> str | None:
 
 
 def _is_fetchable_source_url(url: str | None) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    parts = [part for part in parsed.path.split("/") if part]
-    return parsed.netloc == "clawhub.ai" and len(parts) >= 2 and parts[0] == "skills"
+    from agent_rep.scanners.source_fetcher import _is_clawhub_skill_url
+
+    return bool(url) and _is_clawhub_skill_url(url)
 
 
 def _split_logins(raw: tuple[str, ...]) -> tuple[str, ...]:
@@ -242,9 +240,7 @@ async def _run_scan_for_entries(
         if _is_fetchable_source_url(entry.source_url):
             skills_to_fetch.append((entry.skill_id, entry.source_url))
             continue
-        if normalized_url is None:
-            non_git_entries.append(entry)
-            continue
+        non_git_entries.append(entry)
 
     has_metadata_scanners = any(s in _METADATA_ONLY_SCANNERS for s in scanner_names)
 
@@ -256,7 +252,9 @@ async def _run_scan_for_entries(
             f"Resolving {len(non_git_entries)} non-git URL(s) via npm registry..."
         )
         resolved = await resolve_source_urls(
-            non_git_entries, max_parallel=parallel
+            non_git_entries,
+            max_parallel=parallel,
+            github_token=os.environ.get("GITHUB_TOKEN"),
         )
         if resolved:
             console.print(

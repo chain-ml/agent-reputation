@@ -86,11 +86,17 @@ def _lookup_original_source_url(
     skills: list[tuple[str, str]],
     fetch_key: str,
 ) -> str:
-    return next(
-        source_url
-        for skill_id, source_url in skills
-        if _fetch_key(source_url, skill_id) == fetch_key
+    source_url = next(
+        (
+            source_url
+            for skill_id, source_url in skills
+            if _fetch_key(source_url, skill_id) == fetch_key
+        ),
+        None,
     )
+    if source_url is None:
+        raise KeyError(f"original source URL not found for fetch key {fetch_key!r}")
+    return source_url
 
 
 def _write_fetch_stamp(path: Path) -> None:
@@ -103,7 +109,7 @@ def _extract_zip_bytes(archive: bytes, dest: Path) -> None:
             member_path = Path(member.filename)
             if member_path.is_absolute() or ".." in member_path.parts:
                 raise RuntimeError(f"unsafe zip entry: {member.filename}")
-        zf.extractall(dest)
+            zf.extract(member, dest)
 
     top_level = [entry for entry in dest.iterdir() if entry.name != FETCH_STAMP]
     if len(top_level) == 1 and top_level[0].is_dir():

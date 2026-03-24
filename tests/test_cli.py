@@ -19,6 +19,7 @@ from agent_rep.ingest.repository import (
     HoldoutCandidate,
     HoldoutReviewPackage,
     HoldoutStatus,
+    ReviewedSkillAnalysisEntry,
     SkillsShSignalReport,
     SkillsShSignalReportRow,
     SuspiciousClawHubCandidate,
@@ -31,6 +32,7 @@ from agent_rep.ingest.service import (
     PublicIngestResult,
     SourceProbeResult,
 )
+from agent_rep.models import RiskLayer, ScanResult, Severity
 
 
 @pytest.fixture
@@ -907,6 +909,87 @@ class TestHoldoutCommands:
         assert "64%" in result.output
         assert "44%" in result.output
         assert "28%" in result.output
+
+
+class TestFpAnalysisReportCommand:
+    def test_fp_analysis_report(self, runner, mock_pool, tmp_path):
+        get_pool_coro, _ = mock_pool
+        review_file = tmp_path / "reviews.json"
+        output = tmp_path / "fp-analysis.json"
+        review_file.write_text(
+            json.dumps(
+                {
+                    "reviews": [
+                        {
+                            "skill_id": "skills_sh:org/repo/skill-a",
+                            "impression": "high_concern",
+                        },
+                        {
+                            "skill_id": "skills_sh:org/repo/skill-b",
+                            "impression": "noise",
+                        },
+                    ]
+                }
+            )
+        )
+
+        dataset = {
+            "skills_sh:org/repo/skill-a": ReviewedSkillAnalysisEntry(
+                skill_id="skills_sh:org/repo/skill-a",
+                registry="skills_sh",
+                source_url="https://github.com/org/repo",
+                developer_github="org",
+                github_owner_type="Organization",
+                dev_github_account_age_days=20,
+                dev_github_public_repos=1,
+                dev_github_contributions_last_year=0,
+                dev_github_org_members=1,
+                scans=[
+                    ScanResult(
+                        skill_id="skills_sh:org/repo/skill-a",
+                        scanner_name="aguara",
+                        risk_layer=RiskLayer.L3_ORCHESTRATION,
+                        risk_level=Severity.HIGH,
+                        findings_count=2,
+                    )
+                ],
+            ),
+            "skills_sh:org/repo/skill-b": ReviewedSkillAnalysisEntry(
+                skill_id="skills_sh:org/repo/skill-b",
+                registry="skills_sh",
+                source_url="https://github.com/org/repo",
+                developer_github="org",
+                github_owner_type="User",
+                dev_github_account_age_days=500,
+                dev_github_public_repos=10,
+                dev_github_contributions_last_year=4,
+                dev_github_org_members=None,
+                scans=[
+                    ScanResult(
+                        skill_id="skills_sh:org/repo/skill-b",
+                        scanner_name="aguara",
+                        risk_layer=RiskLayer.L3_ORCHESTRATION,
+                        risk_level=Severity.HIGH,
+                        findings_count=1,
+                    )
+                ],
+            ),
+        }
+
+        with patch("agent_rep.cli.get_pool", side_effect=get_pool_coro), patch(
+            "agent_rep.ingest.repository.load_reviewed_skill_analysis_dataset",
+            return_value=dataset,
+        ):
+            result = runner.invoke(
+                main,
+                ["fp-analysis-report", str(review_file), "--output", str(output)],
+            )
+
+        payload = json.loads(output.read_text())
+        assert result.exit_code == 0
+        assert "False Positive Amplification Report" in result.output
+        assert payload["reviewer_count"] == 2
+        assert payload["best_strategy"]["strategy_name"] == "union"
 
 
 class TestStatsCommand:

@@ -15,7 +15,10 @@ uv sync --extra dev              # + test/lint deps
 
 # Set up Postgres (native tools)
 createdb agent_rep
-psql agent_rep < src/migrations/001_initial.sql
+for f in src/migrations/*.sql; do psql agent_rep < "$f"; done
+
+# Build scanner Docker images (required for scan-emerging)
+docker compose build
 
 # Configure
 cp .env.example .env             # edit with your DATABASE_URL, API tokens
@@ -45,9 +48,13 @@ docker run --name agent-rep-pg \
   -p 5432:5432 \
   -d postgres:16-alpine
 
-# Apply schema
-docker exec -i agent-rep-pg \
-  psql -U postgres -d agent_rep < src/migrations/001_initial.sql
+# Apply all migrations
+for f in src/migrations/*.sql; do
+  docker exec -i agent-rep-pg psql -U postgres -d agent_rep < "$f"
+done
+
+# Build scanner Docker images (required for scan-emerging)
+docker compose build
 
 # Configure the app to use the container
 export DATABASE_URL='postgresql://postgres:postgres@localhost:5432/agent_rep'
@@ -86,6 +93,91 @@ To stop and remove the container later:
 
 ```bash
 docker rm -f agent-rep-pg
+```
+
+## Scanner Docker Images
+
+The self-run scanners each run inside isolated Docker containers. You must build
+the images locally before running `scan-emerging` or any scanner-based commands.
+
+### Build all images at once
+
+```bash
+docker compose build
+```
+
+This builds all 5 scanner images from `docker-compose.yml`:
+
+| Image | Dockerfile | Base | Notes |
+|-------|-----------|------|-------|
+| `agent-rep/aguara:latest` | `docker/Dockerfile.aguara` | `golang:1.25-alpine` | Compiles Go binary from source |
+| `agent-rep/cisco-skill-scanner:latest` | `docker/Dockerfile.cisco-skill` | — | Cisco AI Skill Scanner |
+| `agent-rep/cisco-mcp-scanner:latest` | `docker/Dockerfile.cisco-mcp` | — | Cisco MCP Scanner |
+| `agent-rep/mcphound:latest` | `docker/Dockerfile.mcphound` | `node:20-slim` | Installs from npm |
+| `agent-rep/snyk:latest` | `docker/Dockerfile.snyk` | `python:3.12-slim` | Downloads Snyk CLI binary (amd64/arm64) |
+
+### Build a single image
+
+```bash
+docker build -t agent-rep/aguara:latest -f docker/Dockerfile.aguara .
+docker build -t agent-rep/cisco-skill-scanner:latest -f docker/Dockerfile.cisco-skill .
+docker build -t agent-rep/cisco-mcp-scanner:latest -f docker/Dockerfile.cisco-mcp .
+docker build -t agent-rep/mcphound:latest -f docker/Dockerfile.mcphound .
+docker build -t agent-rep/snyk:latest -f docker/Dockerfile.snyk .
+```
+
+### Verify images are built
+
+```bash
+docker images | grep agent-rep
+```
+
+You should see all 5 images listed.
+
+### Prerequisites
+
+- **Docker** daemon running (`docker info` to verify)
+- **Internet access** during build (images download dependencies: Go modules, npm packages, Snyk binary)
+- **Snyk token** (optional): only needed if running the Snyk scanner. Set `SNYK_TOKEN` in `.env`
+
+### Security model
+
+All scanner containers run with hardened defaults (defined in `docker-compose.yml`):
+
+- Read-only root filesystem
+- All Linux capabilities dropped
+- No network access (except Snyk, which needs `api.snyk.io`)
+- CPU: 0.5 cores, Memory: 512MB, PIDs: 256
+- `/tmp` mounted noexec, nosuid
+
+### Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| `docker: Error response from daemon: No such image` | Image not built | Run `docker compose build` |
+| Aguara build fails with Go errors | Network issue during `go install` | Check internet / proxy settings |
+| MCPhound build fails with npm errors | npm registry unreachable | Check internet / npm config |
+| Snyk scanner produces no results | Missing token | Set `SNYK_TOKEN` in `.env` |
+| Scanner timeout | Large skill or slow machine | Increase `AGUARA_SCAN_TIMEOUT_SECONDS` (default 90s) |
+
+## Database Setup
+
+### All migrations
+
+The schema is split across multiple migration files. Apply them in order:
+
+```bash
+# With local psql:
+psql agent_rep < src/migrations/001_initial.sql
+psql agent_rep < src/migrations/002_github_repos.sql
+psql agent_rep < src/migrations/003_skill_popularity_metrics.sql
+psql agent_rep < src/migrations/004_clawhub_skill_owners.sql
+psql agent_rep < src/migrations/005_mcp_server_refs.sql
+
+# Or with Docker Postgres:
+for f in src/migrations/*.sql; do
+  docker exec -i agent-rep-pg psql -U postgres -d agent_rep < "$f"
+done
 ```
 
 ## Architecture

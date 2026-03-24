@@ -193,6 +193,22 @@ class SkillsShSignalReport:
 
 
 @dataclass(frozen=True)
+class ReviewedSkillAnalysisEntry:
+    """Latest scan/context payload for one reviewed skill."""
+
+    skill_id: str
+    registry: str
+    source_url: str | None
+    developer_github: str | None
+    github_owner_type: str | None
+    dev_github_account_age_days: int | None
+    dev_github_public_repos: int | None
+    dev_github_contributions_last_year: int | None
+    dev_github_org_members: int | None
+    scans: list[ScanResult]
+
+
+@dataclass(frozen=True)
 class ClawHubOwnerEnhancementCandidate:
     """Popular ClawHub skill queued for owner/detail enrichment."""
 
@@ -636,6 +652,100 @@ async def load_labeled_skill_dataset(
 
         dataset.setdefault(skill_id, []).append(row_to_scan_result(row))
     return dataset, truth
+
+
+async def load_reviewed_skill_analysis_dataset(
+    conn: asyncpg.Connection,
+    skill_ids: list[str],
+) -> dict[str, ReviewedSkillAnalysisEntry]:
+    """Load latest scans and credibility context for a reviewed skill set."""
+    if not skill_ids:
+        return {}
+
+    rows = await conn.fetch(
+        """
+        WITH latest_scans AS (
+            SELECT DISTINCT ON (sr.skill_id, sr.scanner_name)
+                sr.skill_id,
+                sr.content_hash,
+                sr.scanner_name,
+                sr.scanner_version,
+                sr.risk_layer,
+                sr.scan_timestamp,
+                sr.risk_score,
+                sr.risk_level,
+                sr.findings_count,
+                sr.findings,
+                sr.raw_output
+            FROM scan_results AS sr
+            WHERE sr.skill_id = ANY($1::text[])
+            ORDER BY sr.skill_id, sr.scanner_name, sr.scan_timestamp DESC
+        )
+        SELECT
+            skills.id AS skill_id,
+            skills.registry,
+            skills.source_url,
+            skills.developer_github,
+            skills.dev_profile_raw ->> 'github_owner_type' AS github_owner_type,
+            skills.dev_github_account_age_days,
+            skills.dev_github_public_repos,
+            skills.dev_github_contributions_last_year,
+            skills.dev_github_org_members,
+            latest_scans.content_hash,
+            latest_scans.scanner_name,
+            latest_scans.scanner_version,
+            latest_scans.risk_layer,
+            latest_scans.scan_timestamp,
+            latest_scans.risk_score,
+            latest_scans.risk_level,
+            latest_scans.findings_count,
+            latest_scans.findings,
+            latest_scans.raw_output
+        FROM skills
+        LEFT JOIN latest_scans ON latest_scans.skill_id = skills.id
+        WHERE skills.id = ANY($1::text[])
+        ORDER BY skills.id, latest_scans.scanner_name
+        """,
+        skill_ids,
+    )
+
+    dataset: dict[str, ReviewedSkillAnalysisEntry] = {}
+    scans_by_skill: dict[str, list[ScanResult]] = {}
+    for row in rows:
+        skill_id = row["skill_id"]
+        if skill_id not in dataset:
+            dataset[skill_id] = ReviewedSkillAnalysisEntry(
+                skill_id=skill_id,
+                registry=row["registry"],
+                source_url=row.get("source_url"),
+                developer_github=row.get("developer_github"),
+                github_owner_type=row.get("github_owner_type"),
+                dev_github_account_age_days=row.get("dev_github_account_age_days"),
+                dev_github_public_repos=row.get("dev_github_public_repos"),
+                dev_github_contributions_last_year=row.get("dev_github_contributions_last_year"),
+                dev_github_org_members=row.get("dev_github_org_members"),
+                scans=[],
+            )
+            scans_by_skill[skill_id] = []
+
+        if row.get("scanner_name"):
+            scans_by_skill[skill_id].append(row_to_scan_result(row))
+
+    return {
+        skill_id: ReviewedSkillAnalysisEntry(
+            skill_id=entry.skill_id,
+            registry=entry.registry,
+            source_url=entry.source_url,
+            developer_github=entry.developer_github,
+            github_owner_type=entry.github_owner_type,
+            dev_github_account_age_days=entry.dev_github_account_age_days,
+            dev_github_public_repos=entry.dev_github_public_repos,
+            dev_github_contributions_last_year=entry.dev_github_contributions_last_year,
+            dev_github_org_members=entry.dev_github_org_members,
+            scans=scans_by_skill[skill_id],
+        )
+        for skill_id, entry in dataset.items()
+    }
 
 
 RISK_RANK_SQL = """

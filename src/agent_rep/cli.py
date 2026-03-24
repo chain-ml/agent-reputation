@@ -2089,6 +2089,153 @@ def skills_sh_signal_report(
     _run_async(_skills_sh_signal_report())
 
 
+@main.command("fp-analysis-report")
+@click.argument("review_file", type=click.Path(exists=True))
+@click.option("--output", type=click.Path(), help="Optional JSON file to write the report to")
+def fp_analysis_report(review_file: str, output: str | None) -> None:
+    """Run Criterion 4 false-positive amplification analysis from reviewer impressions."""
+
+    async def _fp_analysis_report():
+        from agent_rep.analysis.fp_analysis import (
+            build_false_positive_analysis_report,
+            parse_reviewer_impressions,
+        )
+        from agent_rep.ingest.repository import load_reviewed_skill_analysis_dataset
+
+        payload = json.loads(Path(review_file).read_text())
+        impressions = parse_reviewer_impressions(payload)
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            dataset = await load_reviewed_skill_analysis_dataset(
+                conn,
+                [impression.skill_id for impression in impressions],
+            )
+        await pool.close()
+
+        report = build_false_positive_analysis_report(dataset, impressions)
+
+        if output:
+            serialized = {
+                "reviewer_count": report.reviewer_count,
+                "decisive_reviews": report.decisive_reviews,
+                "concern_reviews": report.concern_reviews,
+                "noise_reviews": report.noise_reviews,
+                "ambiguous_reviews": report.ambiguous_reviews,
+                "scanners": report.scanners,
+                "per_scanner_precision": [item.__dict__ for item in report.per_scanner_precision],
+                "flag_thresholds": [item.__dict__ for item in report.flag_thresholds],
+                "correlation_matrix": [item.__dict__ for item in report.correlation_matrix],
+                "aggregation_strategies": [
+                    {
+                        **item.__dict__,
+                        "details": item.details,
+                    }
+                    for item in report.aggregation_strategies
+                ],
+                "best_individual_precision": (
+                    report.best_individual_precision.__dict__
+                    if report.best_individual_precision
+                    else None
+                ),
+                "best_strategy": report.best_strategy.__dict__ if report.best_strategy else None,
+            }
+            Path(output).write_text(json.dumps(serialized, indent=2) + "\n")
+            console.print(f"[green]Wrote false-positive analysis report to {output}[/green]")
+
+        console.print("[bold]False Positive Amplification Report[/bold]")
+        console.print(
+            f"Reviews: {report.reviewer_count} "
+            f"(decisive={report.decisive_reviews}, concern={report.concern_reviews}, "
+            f"noise={report.noise_reviews}, ambiguous={report.ambiguous_reviews})"
+        )
+        if (
+            report.best_individual_precision
+            and report.best_individual_precision.precision is not None
+        ):
+            console.print(
+                "Best individual scanner precision: "
+                f"{report.best_individual_precision.scanner_name} "
+                f"({report.best_individual_precision.precision:.0%})"
+            )
+        if report.best_strategy and report.best_strategy.concern_rate is not None:
+            console.print(
+                "Best aggregation strategy: "
+                f"{report.best_strategy.strategy_name} "
+                f"({report.best_strategy.concern_rate:.0%} confirmed-concern rate)"
+            )
+
+        scanner_table = Table(title="Per-Scanner Precision")
+        scanner_table.add_column("Scanner")
+        scanner_table.add_column("Flags")
+        scanner_table.add_column("Concern")
+        scanner_table.add_column("Noise")
+        scanner_table.add_column("Ambiguous")
+        scanner_table.add_column("Precision")
+        for item in report.per_scanner_precision:
+            scanner_table.add_row(
+                item.scanner_name,
+                str(item.flags_reviewed),
+                str(item.concern_flags),
+                str(item.noise_flags),
+                str(item.ambiguous_flags),
+                f"{item.precision:.0%}" if item.precision is not None else "n/a",
+            )
+        console.print(scanner_table)
+
+        threshold_table = Table(title="Flag Threshold Analysis")
+        threshold_table.add_column("Min Flags")
+        threshold_table.add_column("Skills")
+        threshold_table.add_column("Concern")
+        threshold_table.add_column("Noise")
+        threshold_table.add_column("Ambiguous")
+        threshold_table.add_column("Concern Rate")
+        for item in report.flag_thresholds:
+            threshold_table.add_row(
+                str(item.min_flags),
+                str(item.skills_flagged),
+                str(item.concern_count),
+                str(item.noise_count),
+                str(item.ambiguous_count),
+                f"{item.concern_rate:.0%}" if item.concern_rate is not None else "n/a",
+            )
+        console.print(threshold_table)
+
+        strategy_table = Table(title="Aggregation Strategy Comparison")
+        strategy_table.add_column("Strategy")
+        strategy_table.add_column("Skills")
+        strategy_table.add_column("Concern")
+        strategy_table.add_column("Noise")
+        strategy_table.add_column("Ambiguous")
+        strategy_table.add_column("Concern Rate")
+        for item in report.aggregation_strategies:
+            strategy_table.add_row(
+                item.strategy_name,
+                str(item.skills_flagged),
+                str(item.concern_count),
+                str(item.noise_count),
+                str(item.ambiguous_count),
+                f"{item.concern_rate:.0%}" if item.concern_rate is not None else "n/a",
+            )
+        console.print(strategy_table)
+
+        correlation_table = Table(title="Scanner Correlation Matrix")
+        correlation_table.add_column("Scanner A")
+        correlation_table.add_column("Scanner B")
+        correlation_table.add_column("Overlap")
+        correlation_table.add_column("Phi")
+        for item in report.correlation_matrix:
+            correlation_table.add_row(
+                item.scanner_a,
+                item.scanner_b,
+                str(item.overlap_count),
+                f"{item.phi_correlation:.2f}" if item.phi_correlation is not None else "n/a",
+            )
+        console.print(correlation_table)
+
+    _run_async(_fp_analysis_report())
+
+
 @main.command()
 @click.argument("output_path", type=click.Path())
 @click.option("--format", "fmt", type=click.Choice(["csv", "json"]), default="csv")

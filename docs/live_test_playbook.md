@@ -15,18 +15,45 @@ Use this as the authoritative P0 live-test sequence.
 ## Preconditions
 
 - Repo is on current `main` with the scanner and hosted-source PRs merged.
-- Docker is available for Postgres and scanner images.
-- `.env` exists in the repo root.
-- Scanner images build and run locally.
+- Docker daemon is running (`docker info` to verify).
+- `.env` exists in the repo root (see [Environment](#environment) below).
+- Python deps installed: `uv sync && uv sync --extra analysis --extra dev`
 
-Apply all migrations before the first live run:
+### Build scanner Docker images
+
+All 5 scanner images must be built locally before `scan-emerging` will work:
 
 ```bash
-docker exec -i agent-rep-pg psql -U postgres -d agent_rep < src/migrations/001_initial.sql
-docker exec -i agent-rep-pg psql -U postgres -d agent_rep < src/migrations/002_github_repos.sql
-docker exec -i agent-rep-pg psql -U postgres -d agent_rep < src/migrations/003_skill_popularity_metrics.sql
-docker exec -i agent-rep-pg psql -U postgres -d agent_rep < src/migrations/004_clawhub_skill_owners.sql
-docker exec -i agent-rep-pg psql -U postgres -d agent_rep < src/migrations/005_mcp_server_refs.sql
+docker compose build
+```
+
+Verify they exist:
+
+```bash
+docker images | grep agent-rep
+```
+
+You should see: `agent-rep/aguara`, `agent-rep/cisco-skill-scanner`,
+`agent-rep/cisco-mcp-scanner`, `agent-rep/mcphound`, `agent-rep/snyk`.
+
+See the [Scanner Docker Images](../README.md#scanner-docker-images) section in
+the README for individual build commands and troubleshooting.
+
+### Start Postgres and apply migrations
+
+```bash
+# Start Postgres (skip if you already have one running)
+docker run --name agent-rep-pg \
+  -e POSTGRES_DB=agent_rep \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  -d postgres:16-alpine
+
+# Apply all migrations
+for f in src/migrations/*.sql; do
+  docker exec -i agent-rep-pg psql -U postgres -d agent_rep < "$f"
+done
 ```
 
 ## Environment

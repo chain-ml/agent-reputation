@@ -1,7 +1,8 @@
 [project]
-name = "agent-rep"
+name = "theoriq-agent-reputation-layer"
 version = "0.1.0"
-description = "VirusTotal for agent skills: aggregated reputation signals for skill safety"
+description = "Theoriq Agent Reputation Layer for agent skill trust and safety"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "asyncpg>=0.30.0",

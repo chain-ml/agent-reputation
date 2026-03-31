@@ -2,6 +2,10 @@
 
 VirusTotal for agent skills: aggregated reputation signals from 10+ independent scanners, normalized into a unified risk assessment.
 
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
 **Phase:** Signal Quality POC (4 weeks, go/no-go at Week 2)
 
 **Spec:** `../pm/specs/poc_phase1.md` (v3.0)

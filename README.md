@@ -1,10 +1,6 @@
-# Agent Reputation System - POC
+# Theoriq Agent Reputation Layer
 
-VirusTotal for agent skills: aggregated reputation signals from 10+ independent scanners, normalized into a unified risk assessment.
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
+Aggregated reputation signals for agent skills across scanners, provenance, and ecosystem metadata.
 
 **Phase:** Signal Quality POC (4 weeks, go/no-go at Week 2)
 
@@ -283,6 +279,10 @@ data/                          # gitignored local cache
 uv run ruff check src/ tests/   # lint
 uv run pytest                    # test
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
 
 ## Key References
 
